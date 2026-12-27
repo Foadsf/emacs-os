@@ -1513,7 +1513,7 @@ main (int argc, char **argv)
   skip_args = 0;
   if (argmatch (argv, argc, "-print-version", "--print-version", 13, NULL, &skip_args))
     {
-      puts ("0.3.0");
+      puts ("0.4.0");
       exit (0);
     }
   if (argmatch (argv, argc, "-version", "--version", 3, NULL, &skip_args))

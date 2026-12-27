@@ -26,6 +26,7 @@
     (define-key map (kbd "l") #'emacs-os-tags-open)
     (define-key map (kbd "o") #'emacs-os-office-open)
     (define-key map (kbd "a") #'emacs-os-assistant-open)
+    (define-key map (kbd "A") #'emacs-os-accounts-open)
     (define-key map (kbd "s") #'emacs-os-settings-open)
     (define-key map (kbd "x") #'emacs-os-terminal-open)
     (define-key map (kbd "k") #'emacs-os-palette-open)
@@ -223,12 +224,12 @@
 
         ;; Clean bottom utility bar
         (emacs-os-ui-insert-keycap-bar
-         `(("F1" "Shortcuts" ,#'emacs-os-shortcuts-open)
+         `(("A" "Accounts (MS / Google)" ,#'emacs-os-accounts-open)
+           ("F1" "Shortcuts" ,#'emacs-os-shortcuts-open)
            ("Ctrl+B" "Sidebar" ,#'emacs-os-sidebar-toggle)
            ("T" ,(format "Theme: %s" emacs-os-current-theme) ,#'emacs-os-cycle-theme)
            ("w" "Weather" ,#'emacs-os-weather-refresh)
-           ("a" "Assistant" ,#'emacs-os-assistant-open)
-           ("e" "Edit Note" ,#'emacs-os-dashboard-edit-note)))
+           ("a" "Assistant" ,#'emacs-os-assistant-open)))
         (goto-char (point-min))))
     (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))
     buf))

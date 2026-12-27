@@ -31,6 +31,8 @@
      ("Pictures"   image     "*Emacs OS Pictures*"  emacs-os-pictures-open)
      ("Music"      music     "*Emacs OS Music*"     emacs-os-music-open))
     ("SYSTEM"
+     ("Accounts"   user      "*Emacs OS Accounts*"  emacs-os-accounts-open)
+     ("Cloud Drive" cloud    "*Emacs OS Cloud Drive*" emacs-os-cloud-drive-open)
      ("Web"        web       "*Emacs OS Browser*"   emacs-os-browser-open)
      ("Terminal"   terminal  "*Emacs OS Terminal*"  emacs-os-terminal-open)
      ("Calculator" calc      "*Emacs OS Calc*"      emacs-os-calc-open)

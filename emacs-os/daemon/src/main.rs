@@ -2,10 +2,12 @@ mod apps;
 mod archive;
 mod assistant;
 mod calc;
+mod cloud;
 mod enclave;
 mod mail;
 mod metadata;
 mod music;
+mod oauth;
 mod office;
 mod pdf;
 mod pictures;
@@ -36,6 +38,7 @@ struct DaemonState {
     apps: apps::AppSupervisor,
     assistant: assistant::AssistantEngine,
     protocols: protocols::ProtocolHub,
+    oauth: oauth::OAuthManager,
     webview: webview::WebViewManager,
     terminals: pty::TerminalManager,
     pictures: pictures::PictureStudio,
@@ -183,6 +186,7 @@ fn init_state(root: PathBuf) -> Result<DaemonState, String> {
         apps,
         assistant: assistant::AssistantEngine::new(),
         protocols: protocols::ProtocolHub::new(),
+        oauth: oauth::OAuthManager::new(),
         webview: webview::WebViewManager::new(),
         terminals: pty::TerminalManager::new(),
         pictures: pictures::PictureStudio::new(),
@@ -406,6 +410,209 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 .consume_pkce(state)
                 .map(|c| json!(c))
                 .map_err(|e| (-32602, e))
+        }
+
+        // First-class Microsoft, Google & Custom OIDC OAuth2 + Encrypted Vault
+        "auth.providers.list" => {
+            let list = st.oauth.load_provider_configs(&st.enclave.data_root);
+            let sanitized: Vec<Value> = list
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "provider": c.provider,
+                        "label": c.label,
+                        "client_id": c.client_id,
+                        "has_client_secret": !c.client_secret.is_empty(),
+                        "tenant": c.tenant,
+                        "auth_endpoint": c.auth_endpoint,
+                        "token_endpoint": c.token_endpoint,
+                        "device_endpoint": c.device_endpoint,
+                        "scope": c.scope,
+                        "configured": !c.client_id.trim().is_empty()
+                    })
+                })
+                .collect();
+            Ok(json!(sanitized))
+        }
+        "auth.providers.save" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft").to_ascii_lowercase();
+            let cid = params["client_id"].as_str().unwrap_or("");
+            let csec = params["client_secret"].as_str().unwrap_or("");
+            let tenant = params["tenant"].as_str().unwrap_or("common");
+            let mut cfg = match prov.as_str() {
+                "microsoft" => oauth::ProviderConfig::microsoft_default(cid, tenant),
+                "google" => oauth::ProviderConfig::google_default(cid, csec),
+                _ => oauth::ProviderConfig {
+                    provider: prov.clone(),
+                    label: params["label"].as_str().unwrap_or("Custom OIDC").to_string(),
+                    client_id: cid.trim().to_string(),
+                    client_secret: csec.trim().to_string(),
+                    tenant: tenant.to_string(),
+                    auth_endpoint: params["auth_endpoint"].as_str().unwrap_or("").to_string(),
+                    token_endpoint: params["token_endpoint"].as_str().unwrap_or("").to_string(),
+                    device_endpoint: params["device_endpoint"].as_str().unwrap_or("").to_string(),
+                    userinfo_endpoint: params["userinfo_endpoint"].as_str().unwrap_or("").to_string(),
+                    scope: params["scope"].as_str().unwrap_or("openid email profile").to_string(),
+                },
+            };
+            if let Some(sc) = params["scope"].as_str() {
+                if !sc.trim().is_empty() {
+                    cfg.scope = sc.trim().to_string();
+                }
+            }
+            st.oauth
+                .save_provider_config(&st.enclave.data_root, cfg)
+                .map(|l| json!({"saved": true, "providers": l.len()}))
+                .map_err(map_lock_err)
+        }
+        "auth.status" => {
+            let accounts = st
+                .enclave
+                .active_meta_dir()
+                .map(|m| oauth::list_connected_accounts(&m))
+                .unwrap_or_default();
+            Ok(json!({
+                "active_session": st.enclave.active_session().ok(),
+                "accounts": accounts
+            }))
+        }
+        "auth.oauth.start_loopback" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            let open_browser = params["open_browser"].as_bool().unwrap_or(true);
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(cfg), Ok(meta)) => st
+                    .oauth
+                    .start_loopback_login(cfg, meta, open_browser)
+                    .map(|f| json!(f))
+                    .map_err(|e| (-32060, e)),
+                (Err(e), _) | (_, Err(e)) => Err((-32060, e)),
+            }
+        }
+        "auth.oauth.start_device" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(cfg), Ok(meta)) => st
+                    .oauth
+                    .start_device_login(cfg, meta)
+                    .map(|f| json!(f))
+                    .map_err(|e| (-32061, e)),
+                (Err(e), _) | (_, Err(e)) => Err((-32061, e)),
+            }
+        }
+        "auth.oauth.poll" => {
+            let fid = params["flow_id"].as_str().unwrap_or("");
+            let remember = params["remember"].as_bool().unwrap_or(true);
+            match st.oauth.poll_flow(fid) {
+                Ok((flow_st, Some(tok))) => {
+                    // Activate dedicated enclave for the verified cloud account & mirror sealed token into it.
+                    if let Ok(_sess) = st.enclave.signin(&tok.email, Some(&tok.display_name), remember) {
+                        if let Ok(new_meta) = st.enclave.active_meta_dir() {
+                            let mut v = oauth::load_vault(&new_meta);
+                            v.insert(tok.provider.clone(), tok);
+                            let _ = oauth::save_vault(&new_meta, &v);
+                        }
+                    }
+                    Ok(json!(flow_st))
+                }
+                Ok((flow_st, None)) => Ok(json!(flow_st)),
+                Err(e) => Err((-32062, e)),
+            }
+        }
+        "auth.oauth.disconnect" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| oauth::disconnect_provider(&m, prov))
+                .map(|b| json!({"disconnected": b, "provider": prov}))
+                .map_err(map_lock_err)
+        }
+
+        // Live Cloud Connectors (Microsoft Graph & Google Workspace APIs)
+        "cloud.sync_all" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(cfg), Ok(meta)) => cloud::sync_all(&cfg, &meta, &cloud::ApiEndpoints::default())
+                    .map(|r| json!(r))
+                    .map_err(|e| (-32063, e)),
+                (Err(e), _) | (_, Err(e)) => Err((-32063, e)),
+            }
+        }
+        "cloud.drive.list" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            let folder_id = params["folder_id"].as_str();
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(cfg), Ok(meta)) => cloud::list_drive(&cfg, &meta, folder_id, &cloud::ApiEndpoints::default())
+                    .map(|items| json!(items))
+                    .map_err(|e| (-32064, e)),
+                (Err(e), _) | (_, Err(e)) => Err((-32064, e)),
+            }
+        }
+        "cloud.drive.download" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            let item_id = params["item_id"].as_str().unwrap_or("");
+            let dest_rel = params["dest_rel"].as_str().unwrap_or("downloaded.bin");
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+                st.enclave.resolve_user_path(dest_rel),
+            ) {
+                (Ok(cfg), Ok(meta), Ok(dst)) => {
+                    cloud::download_drive_file(&cfg, &meta, item_id, &dst, &cloud::ApiEndpoints::default())
+                        .map(|n| json!({"saved": dest_rel, "bytes": n}))
+                        .map_err(|e| (-32065, e))
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err((-32065, e)),
+            }
+        }
+        "cloud.drive.upload" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            let rel_path = params["rel_path"].as_str().unwrap_or("");
+            let remote_name = params["remote_name"].as_str().unwrap_or(rel_path);
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+                st.enclave.resolve_user_path(rel_path),
+            ) {
+                (Ok(cfg), Ok(meta), Ok(src)) => {
+                    cloud::upload_drive_file(&cfg, &meta, &src, remote_name, &cloud::ApiEndpoints::default())
+                        .map(|rid| json!({"uploaded": true, "remote_id": rid}))
+                        .map_err(|e| (-32066, e))
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err((-32066, e)),
+            }
+        }
+        "cloud.mail.send" => {
+            let prov = params["provider"].as_str().unwrap_or("microsoft");
+            let to: Vec<String> = params["to"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let subject = params["subject"].as_str().unwrap_or("(No subject)");
+            let body = params["body"].as_str().unwrap_or("");
+            let confirmed = params["confirmed"].as_bool().unwrap_or(false);
+            match (
+                st.oauth.resolve_provider(&st.enclave.data_root, prov),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(cfg), Ok(meta)) => {
+                    cloud::send_or_draft_cloud_mail(&cfg, &meta, &to, subject, body, confirmed, &cloud::ApiEndpoints::default())
+                        .map(|st_str| json!({"status": st_str, "provider": prov}))
+                        .map_err(|e| (-32067, e))
+                }
+                (Err(e), _) | (_, Err(e)) => Err((-32067, e)),
+            }
         }
         "mail.list" => {
             let folder = params["folder"].as_str();

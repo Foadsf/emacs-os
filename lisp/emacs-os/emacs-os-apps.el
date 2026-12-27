@@ -293,6 +293,8 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
         (emacs-os-ui-insert-pill "IMAP/SMTP Account" 'settings #'emacs-os-mail-account-setup)
         (insert " ")
         (emacs-os-ui-insert-pill "Sync IMAP" nil #'emacs-os-mail-sync-interactive)
+        (insert " ")
+        (emacs-os-ui-insert-pill "Sync MS / Google" 'cloud (lambda () (call-interactively #'emacs-os-cloud-sync-all)))
         (insert "\n\n")
 
         ;; Message list
@@ -602,6 +604,9 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
                         (if (boundp 'emacs-os-keymap-profile) emacs-os-keymap-profile 'cua)))
         (insert-text-button " Cycle Theme " 'face 'emacs-os-button-face
                             'action (lambda (_) (emacs-os-cycle-theme) (emacs-os-settings-open)))
+        (insert "  ")
+        (insert-text-button " Microsoft / Google Accounts " 'face 'emacs-os-button-face
+                            'action (lambda (_) (emacs-os-accounts-open)))
         (insert "  ")
         (insert-text-button " Toggle Night Light " 'face 'emacs-os-button-face
                             'action (lambda (_) (emacs-os-toggle-night-light) (emacs-os-settings-open)))

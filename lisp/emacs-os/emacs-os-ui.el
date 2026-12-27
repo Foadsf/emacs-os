@@ -70,6 +70,8 @@
     (star     . "<path d='M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z'/>")
     (code     . "<path d='M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16'/>")
     (archive  . "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M3 9h18M10 13h4'/>")
+    (user     . "<circle cx='12' cy='8' r='4'/><path d='M4 20c1.5-4 5-6 8-6s6.5 2 8 6'/>")
+    (cloud    . "<path d='M6.5 19h11a4.5 4.5 0 00.9-8.9A6 6 0 006.8 8.3 4.5 4.5 0 006.5 19z'/>")
     (check    . "<path d='M5 13l4 4L19 7'/>"))
   "Clean stroke-based SVG icon paths on a 24x24 viewBox.")
 

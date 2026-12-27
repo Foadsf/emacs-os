@@ -13,10 +13,10 @@
 (ert-deftest emacs-os-test-c-primitives ()
   "Verify surgical C-core primitives are compiled into this GNU Emacs binary."
   (should (fboundp 'emacs-os-version))
-  (should (string= (emacs-os-version) "0.3.0"))
+  (should (string= (emacs-os-version) "0.4.0"))
   (should (fboundp 'emacs-os-runtime-info))
   (let ((info (emacs-os-runtime-info)))
-    (should (equal (alist-get 'version info) "0.3.0"))))
+    (should (equal (alist-get 'version info) "0.4.0"))))
 
 (ert-deftest emacs-os-test-themes-and-night-light ()
   "Verify all 4 themes and Night Light toggle cleanly without errors."
@@ -103,11 +103,19 @@
           ;; Fast file find
           (let ((ff (emacs-os-rpc "fs.find" '((query . "type:file")))))
             (should (listp (append ff nil))))
-          ;; Dashboard & SVG card helpers
+          ;; OAuth2 providers & accounts status (Microsoft + Google presets)
+          (let ((provs (emacs-os-rpc "auth.providers.list")))
+            (should (cl-some (lambda (p) (equal (alist-get 'provider p) "microsoft")) (append provs nil)))
+            (should (cl-some (lambda (p) (equal (alist-get 'provider p) "google")) (append provs nil))))
+          (let ((ast (emacs-os-rpc "auth.status")))
+            (should (alist-get 'active_session ast)))
+          ;; Dashboard & Accounts UI rendering
           (let ((buf (emacs-os-dashboard-render)))
             (should (buffer-live-p buf))
             (with-current-buffer buf
-              (should (string-match-p "Good " (buffer-string))))))
+              (should (string-match-p "Good " (buffer-string)))))
+          (emacs-os-accounts-open)
+          (should (get-buffer "*Emacs OS Accounts*")))
       (emacs-os-daemon-stop)
       (delete-directory tmp t))))
 

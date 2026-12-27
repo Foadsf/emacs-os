@@ -15,6 +15,7 @@
 (require 'emacs-os-sidebar)
 (require 'emacs-os-files)
 (require 'emacs-os-media)
+(require 'emacs-os-accounts)
 (require 'emacs-os-apps)
 (require 'emacs-os-palette)
 (require 'emacs-os-assistant)
