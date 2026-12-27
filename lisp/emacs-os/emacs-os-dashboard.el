@@ -137,7 +137,7 @@
           (insert " "))
         (insert "\n")
         (insert (propertize (format "  Emacs OS %s  |  %s  |  ISO Week W%s  |  %s  |  Sync: %s\n\n"
-                                    (if (fboundp 'emacs-os-version) (emacs-os-version) "0.2.0")
+                                    (if (fboundp 'emacs-os-version) (emacs-os-version) "0.2.1")
                                     (if (display-graphic-p) "GUI" "TUI")
                                     (format-time-string "%V")
                                     (format-time-string "%A, %d %B %Y  %H:%M")

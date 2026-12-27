@@ -89,7 +89,7 @@ task wave2 "Wave 2 - Should-Haves (Post-MVP)" {
     allocate agent
   }
 
-  task ape_tui "Cosmopolitan APE Universal TUI Binary Hardening" {
+  task macos_universal_ci "Zero-Mac-Runner macOS Universal 2 Cross-Compile Pipeline" {
     effort 8h
     allocate agent
   }

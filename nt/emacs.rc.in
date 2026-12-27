@@ -1,6 +1,8 @@
 Emacs ICON   icons/emacs.ico
 32649 CURSOR icons/hand.cur
-#if defined (WIN64) || defined (__x86_64__)
+#if defined (__aarch64__) || defined (_M_ARM64)
+1 24 "emacs-arm64.manifest"
+#elif defined (WIN64) || defined (__x86_64__)
 1 24 "emacs-x64.manifest"
 #else
 1 24 "emacs-x86.manifest"

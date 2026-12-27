@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.2.1)"
         required: true
-        default: "v0.2.0"
+        default: "v0.2.1"
 
 permissions:
   contents: write
@@ -114,11 +114,14 @@ jobs:
       - name: Build GNU Emacs Fork (Win32 GUI + TUI)
         shell: msys2 {0}
         run: |
+          export LDFLAGS="${LDFLAGS:-} -lpthread"
+          export CFLAGS="${CFLAGS:-} -Wno-incompatible-pointer-types"
           ./autogen.sh autoconf
           ./configure --build=${{ matrix.triplet }} --host=${{ matrix.triplet }} \
             --prefix="$PWD/dist/prefix" \
             --with-w32 --with-sqlite3 --with-gnutls \
             --with-harfbuzz --with-rsvg --with-webp --with-xml2 \
+            --without-compress-install \
             --without-native-compilation --without-dbus --without-imagemagick --without-tree-sitter
           make -j"$(nproc)"
           make install
@@ -180,6 +183,7 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
           gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "Emacs OS $TAG" \
             --notes "Hardware- and vendor-agnostic monolithic portable binaries for Linux (x86_64/aarch64), Windows (x86_64/arm64), and macOS (arm64/x86_64/Universal 2 built on Linux via Zig + rcodesign), verified with SHA256SUMS." \
-            || gh release upload "$TAG" release-assets/* --clobber
+            || gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

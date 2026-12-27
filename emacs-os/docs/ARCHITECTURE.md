@@ -7,7 +7,7 @@
 Selected corridor from Step 1 CCA:
 
 - **V1-B (Surgical C-Core Fork):** Track upstream GNU Emacs `emacs-30` (`emacs-mirror/emacs`) with minimal, guarded C modifications (`src/emacs_os_core.c` + minimal hooks) to preserve clean upstream rebasing.
-- **V2-C (Hybrid Monolithic Packaging):** Platform-native single-file portable executables (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64`) with `SHA256SUMS`, plus a Cosmopolitan APE universal TUI binary target.
+- **V2-C (Dedicated Per-Platform Monolithic Packaging):** Platform-native single-file portable executables (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64`, `macos-universal`) with `SHA256SUMS`; macOS Universal 2 binaries are cross-compiled, audited, and ad-hoc signed on Linux runners via Zig + `cargo-zigbuild` + pure-Python `macho.py` + `rcodesign`.
 - **V3-B (Native OS WebView + TUI Fallback):** GUI uses platform WebView (`WebKitGTK` / `WKWebView` / `WebView2` bridge) for modern web apps; TUI uses enhanced `eww` plus native protocol clients (IMAP/JMAP, CalDAV, CardDAV, Graph, Matrix).
 - **V4-B (Embedded Static Rust Daemon):** Zero-dependency multi-threaded Rust service (`emacs-os-daemon`) embedded inside the monolith, communicating with Emacs over authenticated loopback JSON-RPC 2.0.
 - **V5-B (Adaptive Unified Workspace Shell):** Modern tiled workspace shell with identical mental model in GUI and TUI: 8 virtual desktops, 7 desktop widgets, `Ctrl+K` command palette & unified search, CUA defaults + 1-click Emacs/Evil toggle, visual File Explorer + Quick Look, Kanban tasks, Mail/Calendar, Terminal, Calculator, Clipboard history, Action Center, and NL Assistant.
@@ -106,7 +106,7 @@ Core RPC Methods:
 | 5 | Single-file monolithic portable launcher (`emacs-os-launcher`) with compile-time SHA-256 verification and `--selftest` | M | Delivers true one-file portable executable experience |
 | 6 | Verified local build & automated test suite (Rust tests, Elisp ERT tests, GUI+TUI headless verification, repo hygiene scan) | M | Proof of working MVP before release |
 | 7 | GitHub Actions cross-platform release pipeline (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-arm64`, `macos-x64`, `SHA256SUMS`) | M | Public fork releases for major OSes/architectures |
-| 8 | Cosmopolitan APE universal TUI-only release workflow | S | Bonus zero-OS-friction TUI binary |
+| 8 | Zero-Mac-runner macOS Universal 2 (`arm64` + `x86_64`) pipeline via Linux Zig + `cargo-zigbuild` + `macho.py` + `rcodesign` | M | Dedicated portable macOS executables built without proprietary Mac CI runners |
 | 9 | Native Windows WebView2 C xwidget embedding inside Win32 frames | S | Rich in-frame browser on Windows (Linux/macOS use `xwidget-webkit` directly) |
 | 10 | Live OAuth2 PKCE sync connectors (OneDrive/Google Drive/IMAP/CalDAV/Matrix) with real credentials | S | Pluggable adapters ready in daemon; live provider verification in Wave 2 |
 | 11 | AOT native-compilation (`libgccjit`) baked into CI release bundles | C | Startup/runtime speed optimization beyond `pdmp` + byte-comp |

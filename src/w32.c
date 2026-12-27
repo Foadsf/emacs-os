@@ -10485,6 +10485,20 @@ init_ntproc (int dumping)
 
   /* Initial preparation for subprocess support: replace our standard
      handles with non-inheritable versions. */
+#ifdef _UCRT
+  {
+    /* On UCRT, fclose(stdout) permanently closes __acrt_iob_func(1) and
+       _fdopen() allocates a new FILE* rather than reattaching stdout.
+       Clearing HANDLE_FLAG_INHERIT keeps standard streams intact.  */
+    HANDLE h;
+    if ((h = GetStdHandle (STD_INPUT_HANDLE)) != INVALID_HANDLE_VALUE && h != NULL)
+      SetHandleInformation (h, HANDLE_FLAG_INHERIT, 0);
+    if ((h = GetStdHandle (STD_OUTPUT_HANDLE)) != INVALID_HANDLE_VALUE && h != NULL)
+      SetHandleInformation (h, HANDLE_FLAG_INHERIT, 0);
+    if ((h = GetStdHandle (STD_ERROR_HANDLE)) != INVALID_HANDLE_VALUE && h != NULL)
+      SetHandleInformation (h, HANDLE_FLAG_INHERIT, 0);
+  }
+#else
   {
     HANDLE parent;
     HANDLE stdin_save =  INVALID_HANDLE_VALUE;
@@ -10541,6 +10555,7 @@ init_ntproc (int dumping)
       _open ("nul", O_TEXT | O_NOINHERIT | O_WRONLY);
     _fdopen (2, "w");
   }
+#endif
 
   /* unfortunately, atexit depends on implementation of malloc */
   /* atexit (term_ntproc); */

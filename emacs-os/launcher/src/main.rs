@@ -206,6 +206,12 @@ fn resolve_portable_data_dir() -> PathBuf {
 }
 
 fn find_emacs_binary(root: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("EMACS_OS_EMACS_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return p;
+        }
+    }
     let candidates = if cfg!(windows) {
         vec![
             root.join("bin").join("emacs.exe"),

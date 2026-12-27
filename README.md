@@ -2,7 +2,7 @@
 
 **Emacs OS** is a hardware- and vendor-agnostic fork of GNU Emacs 30 designed as a self-contained digital workspace where you can live entirely inside one portable executable across both **GUI** and **TUI**.
 
-Every GitHub Release ships single-file monolithic portable binaries for major platforms and architectures (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64`) verified with `SHA256SUMS`, requiring zero host installation (no Python, no Node, no package manager).
+Every GitHub Release ships dedicated single-file monolithic portable binaries for major platforms and architectures (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64`, `macos-universal`) verified with `SHA256SUMS`, requiring zero host installation (no Python, no Node, no package manager). macOS arm64, x86_64, and Universal 2 binaries are cross-compiled, portability-audited, and ad-hoc signed directly on Linux CI runners via Zig, `cargo-zigbuild`, pure-Python `macho.py`, and `rcodesign`.
 
 ## Capabilities
 

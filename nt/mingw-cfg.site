@@ -29,6 +29,9 @@
 # are necessary to steer the test in the direction you need, by
 # judiciously setting variables that control the test results.
 
+# We want to use sys/wait.h from nt/inc (required for Clang/CLANGARM64)
+ac_cv_header_sys_wait_h=yes
+
 # We want to use getopt.h from gnulib
 ac_cv_header_getopt_h=no
 

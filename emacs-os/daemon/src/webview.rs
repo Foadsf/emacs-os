@@ -10,7 +10,9 @@ use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
 use std::process::{Child, Command};
 
 #[derive(Debug, Clone, Serialize)]
