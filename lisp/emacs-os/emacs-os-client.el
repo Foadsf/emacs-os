@@ -38,39 +38,40 @@
 (defun emacs-os-daemon-start ()
   "Start `emacs-os-daemon' if not running and read its JSON handshake."
   (interactive)
-  (when (and emacs-os-daemon-process (process-live-p emacs-os-daemon-process))
-    (cl-return-from emacs-os-daemon-start t))
-  (let ((bin (emacs-os--find-daemon-binary)))
-    (unless bin
-      (cl-return-from emacs-os-daemon-start nil))
-    (let* ((buf (get-buffer-create " *emacs-os-daemon*"))
-           (data-dir (getenv "EMACS_OS_DATA"))
-           (args (append (list "--parent-pid" (number-to-string (emacs-pid)))
-                         (when (and data-dir (not (string-empty-p data-dir)))
-                           (list "--data-dir" data-dir)))))
-      (with-current-buffer buf (erase-buffer))
-      (setq emacs-os-daemon-port nil
-            emacs-os-daemon-token nil)
-      (setq emacs-os-daemon-process
-            (apply #'start-process "emacs-os-daemon" buf bin args))
-      (set-process-query-on-exit-flag emacs-os-daemon-process nil)
-      ;; Wait up to 3 seconds for single-line JSON handshake on stdout.
-      (let ((deadline (+ (float-time) 3.0))
-            (parsed nil))
-        (while (and (not parsed) (< (float-time) deadline)
-                    (process-live-p emacs-os-daemon-process))
-          (accept-process-output emacs-os-daemon-process 0.05)
-          (with-current-buffer buf
-            (goto-char (point-min))
-            (when (re-search-forward "^\\({.*}\\)$" nil t)
-              (let ((obj (ignore-errors
-                           (json-parse-string (match-string 1) :object-type 'alist))))
-                (when (and obj (alist-get 'port obj) (alist-get 'token obj))
-                  (setq emacs-os-daemon-port (alist-get 'port obj)
-                        emacs-os-daemon-token (alist-get 'token obj)
-                        emacs-os-daemon-version (alist-get 'version obj)
-                        parsed t))))))
-        parsed))))
+  (cond
+   ((and emacs-os-daemon-process (process-live-p emacs-os-daemon-process))
+    t)
+   (t
+    (let ((bin (emacs-os--find-daemon-binary)))
+      (when bin
+        (let* ((buf (get-buffer-create " *emacs-os-daemon*"))
+               (data-dir (getenv "EMACS_OS_DATA"))
+               (args (append (list "--parent-pid" (number-to-string (emacs-pid)))
+                             (when (and data-dir (not (string-empty-p data-dir)))
+                               (list "--data-dir" data-dir)))))
+          (with-current-buffer buf (erase-buffer))
+          (setq emacs-os-daemon-port nil
+                emacs-os-daemon-token nil)
+          (setq emacs-os-daemon-process
+                (apply #'start-process "emacs-os-daemon" buf bin args))
+          (set-process-query-on-exit-flag emacs-os-daemon-process nil)
+          ;; Wait up to 3 seconds for single-line JSON handshake on stdout.
+          (let ((deadline (+ (float-time) 3.0))
+                (parsed nil))
+            (while (and (not parsed) (< (float-time) deadline)
+                        (process-live-p emacs-os-daemon-process))
+              (accept-process-output emacs-os-daemon-process 0.05)
+              (with-current-buffer buf
+                (goto-char (point-min))
+                (when (re-search-forward "^\\({.*}\\)$" nil t)
+                  (let ((obj (ignore-errors
+                               (json-parse-string (match-string 1) :object-type 'alist))))
+                    (when (and obj (alist-get 'port obj) (alist-get 'token obj))
+                      (setq emacs-os-daemon-port (alist-get 'port obj)
+                            emacs-os-daemon-token (alist-get 'token obj)
+                            emacs-os-daemon-version (alist-get 'version obj)
+                            parsed t))))))
+            parsed)))))))
 
 (defun emacs-os-daemon-stop ()
   "Cleanly terminate the background daemon."

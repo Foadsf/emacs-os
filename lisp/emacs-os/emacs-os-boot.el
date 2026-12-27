@@ -40,13 +40,7 @@
     (setq emacs-os-recovery-timer
           (run-with-idle-timer 10 t #'emacs-os-recovery-autosave))
     (emacs-os-dashboard-open)
-    (redisplay t)
-    (run-at-time 0.4 nil
-                 (lambda ()
-                   (emacs-os-notify "Emacs OS" "Workspace Ready"
-                                    (format "Running in %s mode. Press Ctrl+K for Command Palette."
-                                            (if (display-graphic-p) "GUI" "TUI"))
-                                    'success)))))
+    (redisplay t)))
 
 (provide 'emacs-os-boot)
 ;;; emacs-os-boot.el ends here

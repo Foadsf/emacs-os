@@ -8,7 +8,7 @@ Every GitHub Release ships dedicated single-file monolithic portable binaries fo
 
 - **Unified Aesthetic GUI + TUI Shell (`lisp/emacs-os/`):**
   - Four curated semantic palettes (**Obsidian Dark**, **Alabaster Light**, **Nordic Slate**, **High Contrast**), warm **Night Light** filter, and live display scaling (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
-  - Intuitive **CUA** shortcuts out of the box (`Ctrl+C/X/V/Z/S/F`, `Ctrl+K` Command Palette, `F11` Fullscreen) with 1-click toggle to classic **Emacs** or **Modal** bindings and an interactive shortcuts sheet (`Ctrl+Alt+/`).
+  - Intuitive **Windows 10 & Apple macOS** shortcuts out of the box (`Ctrl/Cmd+C/X/V/A/Z`, `Ctrl+Y`/`Cmd+Shift+Z` Redo, `Ctrl/Cmd+S/O/N/W/T/F/P/,/Q`, `Ctrl+H` Replace, `Ctrl/Cmd+K` Spotlight Command Palette with vertical fuzzy completion, `Esc` cancel, `F1` Shortcuts, `F11`/`Cmd+Ctrl+F` Fullscreen, `delete-selection-mode`, right-click context menus, smooth scrolling), plus 1-click toggle to classic **Emacs** or **Modal** bindings.
   - **8 Virtual Desktops** (`Alt+1..8`), top workspace bar with ISO week & live clock, window tiling presets (halves, thirds, 2x2 quarters, maximize, layout undo), and `Ctrl+Tab` quick switcher.
   - **Home Dashboard with 7 Live Widgets:** Clock & ISO Week, Calendar & Agenda, Weather (Bright Sky / DWD CC BY 4.0, 0.01 deg privacy rounding), Kanban Tasks, Mail, persistent Quick Note, and workspace-scoped System Telemetry.
 - **Everyday Productivity Suite ("never leave"):**

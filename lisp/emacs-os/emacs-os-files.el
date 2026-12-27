@@ -19,18 +19,28 @@
     (define-key map (kbd "SPC") #'emacs-os-files-quicklook)
     (define-key map (kbd "m") #'emacs-os-files-toggle-mark)
     (define-key map (kbd "u") #'emacs-os-files-up-dir)
+    (define-key map (kbd "<backspace>") #'emacs-os-files-up-dir)
+    (define-key map (kbd "DEL") #'emacs-os-files-up-dir)
+    (define-key map (kbd "M-<up>") #'emacs-os-files-up-dir)
+    (define-key map (kbd "s-<up>") #'emacs-os-files-up-dir)
     (define-key map (kbd "n") #'emacs-os-files-new-file)
     (define-key map (kbd "+") #'emacs-os-files-mkdir)
     (define-key map (kbd "c") #'emacs-os-files-copy)
     (define-key map (kbd "r") #'emacs-os-files-rename)
+    (define-key map (kbd "<f2>") #'emacs-os-files-rename)
     (define-key map (kbd "d") #'emacs-os-files-delete)
+    (define-key map (kbd "<delete>") #'emacs-os-files-delete)
+    (define-key map (kbd "s-<backspace>") #'emacs-os-files-delete)
     (define-key map (kbd "z") #'emacs-os-files-zip)
     (define-key map (kbd "U") #'emacs-os-files-undo)
+    (define-key map (kbd "C-z") #'emacs-os-files-undo)
+    (define-key map (kbd "s-z") #'emacs-os-files-undo)
     (define-key map (kbd "b") #'emacs-os-files-bin-open)
     (define-key map (kbd "/") #'emacs-os-search-files)
     (define-key map (kbd "g") #'emacs-os-files-refresh)
+    (define-key map (kbd "<f5>") #'emacs-os-files-refresh)
     map)
-  "Keymap for Emacs OS File Explorer.")
+  "Keymap for Emacs OS File Explorer (Windows Explorer + macOS Finder shortcuts).")
 
 (define-derived-mode emacs-os-files-mode special-mode "Emacs-OS-Files"
   "Visual File Explorer backed by the enclave daemon."
@@ -69,7 +79,7 @@
     (setq emacs-os-files-entries entries)
     (setq-local header-line-format
                 (propertize
-                 (format "  FILES: /%s   |   [RET] Open  [SPC] Quick Look  [m] Mark  [+] Folder  [c] Copy  [r] Rename  [d] Bin  [z] Zip  [U] Undo  [b] Recycle Bin"
+                 (format "  Files  /%s    ·    Enter Open  ·  Space Quick Look  ·  F2 Rename  ·  Del Bin  ·  Backspace Up"
                          emacs-os-files-cwd)
                  'face 'emacs-os-bar-face))
     (erase-buffer)

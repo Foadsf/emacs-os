@@ -13,10 +13,10 @@
 (ert-deftest emacs-os-test-c-primitives ()
   "Verify surgical C-core primitives are compiled into this GNU Emacs binary."
   (should (fboundp 'emacs-os-version))
-  (should (string= (emacs-os-version) "0.2.3"))
+  (should (string= (emacs-os-version) "0.2.4"))
   (should (fboundp 'emacs-os-runtime-info))
   (let ((info (emacs-os-runtime-info)))
-    (should (equal (alist-get 'version info) "0.2.3"))))
+    (should (equal (alist-get 'version info) "0.2.4"))))
 
 (ert-deftest emacs-os-test-themes-and-night-light ()
   "Verify all 4 themes and Night Light toggle cleanly without errors."
@@ -27,6 +27,33 @@
     (emacs-os-toggle-night-light)
     (should (eq emacs-os-night-light-enabled (not before)))
     (emacs-os-toggle-night-light)))
+
+(ert-deftest emacs-os-test-win10-macos-keybindings ()
+  "Verify Windows 10 and macOS muscle-memory bindings in default CUA profile and Emacs restore."
+  (emacs-os-apply-keymap-profile 'cua)
+  (should (eq emacs-os-keymap-profile 'cua))
+  (should delete-selection-mode)
+  (should (eq (global-key-binding (kbd "C-a")) #'mark-whole-buffer))
+  (should (eq (global-key-binding (kbd "s-a")) #'mark-whole-buffer))
+  (should (eq (global-key-binding (kbd "C-z")) #'undo))
+  (should (eq (global-key-binding (kbd "s-z")) #'undo))
+  (should (eq (global-key-binding (kbd "C-y")) #'undo-redo))
+  (should (eq (global-key-binding (kbd "C-S-z")) #'undo-redo))
+  (should (eq (global-key-binding (kbd "s-Z")) #'undo-redo))
+  (should (eq (global-key-binding (kbd "C-s")) #'save-buffer))
+  (should (eq (global-key-binding (kbd "s-s")) #'save-buffer))
+  (should (eq (global-key-binding (kbd "C-o")) #'find-file))
+  (should (eq (global-key-binding (kbd "s-o")) #'find-file))
+  (should (eq (global-key-binding (kbd "C-w")) #'emacs-os-close-current))
+  (should (eq (global-key-binding (kbd "s-w")) #'emacs-os-close-current))
+  (should (eq (global-key-binding (kbd "C-k")) #'emacs-os-palette-open))
+  (should (eq (global-key-binding (kbd "s-k")) #'emacs-os-palette-open))
+  (should (eq (global-key-binding (kbd "C-,")) #'emacs-os-settings-open))
+  (should (eq (global-key-binding (kbd "s-,")) #'emacs-os-settings-open))
+  (emacs-os-apply-keymap-profile 'emacs)
+  (should (eq (global-key-binding (kbd "C-a")) #'move-beginning-of-line))
+  (should (eq (global-key-binding (kbd "C-k")) #'kill-line))
+  (emacs-os-apply-keymap-profile 'cua))
 
 (ert-deftest emacs-os-test-notifications ()
   "Verify notifications record, unread counter, and Focus Assist."
@@ -57,7 +84,7 @@
           (let ((buf (emacs-os-dashboard-render)))
             (should (buffer-live-p buf))
             (with-current-buffer buf
-              (should (string-match-p "Kanban Tasks" (buffer-string))))))
+              (should (string-match-p "Tasks (" (buffer-string))))))
       (emacs-os-daemon-stop)
       (delete-directory tmp t))))
 

@@ -1,4 +1,4 @@
-;;; emacs-os-dashboard.el --- Responsive GUI/TUI Home Dashboard & 7 Live Widgets -*- lexical-binding: t; -*-
+;;; emacs-os-dashboard.el --- Calm, minimal GUI/TUI Home Dashboard -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -16,55 +16,75 @@
     (define-key map (kbd "t") #'emacs-os-tasks-open)
     (define-key map (kbd "n") #'emacs-os-notes-new)
     (define-key map (kbd "c") #'emacs-os-calc-open)
+    (define-key map (kbd "w") #'emacs-os-weather-refresh)
     (define-key map (kbd "b") #'emacs-os-browser-open)
     (define-key map (kbd "m") #'emacs-os-mail-open)
     (define-key map (kbd "a") #'emacs-os-assistant-open)
     (define-key map (kbd "s") #'emacs-os-settings-open)
-    (define-key map (kbd "p") #'emacs-os-store-open)
     (define-key map (kbd "x") #'emacs-os-terminal-open)
     (define-key map (kbd "k") #'emacs-os-palette-open)
+    (define-key map (kbd "/") #'emacs-os-palette-open)
     (define-key map (kbd "T") #'emacs-os-cycle-theme)
+    (define-key map (kbd "?") #'emacs-os-shortcuts-open)
     map)
   "Keymap for the Emacs OS Home Dashboard.")
 
-(define-derived-mode emacs-os-dashboard-mode special-mode "Emacs-OS-Home"
-  "Interactive visual workspace dashboard with 7 live widgets."
+(define-derived-mode emacs-os-dashboard-mode special-mode "Home"
+  "Calm, minimal visual workspace dashboard across GUI and TUI."
   (setq truncate-lines t
         cursor-type nil)
-  (setq-local header-line-format
-              (propertize "  EMACS OS  |  [k] Palette  [f] Files  [t] Tasks  [b] Web  [x] Terminal  [a] Assistant  [T] Theme  [g] Refresh"
-                          'face 'emacs-os-bar-face)))
+  ;; Keep Home clean: no duplicate header-line under the top tab-bar.
+  (setq-local header-line-format nil))
+
+(defun emacs-os--greeting ()
+  "Return a natural time-of-day greeting."
+  (let ((hr (string-to-number (format-time-string "%H"))))
+    (cond
+     ((< hr 12) "Good morning")
+     ((< hr 18) "Good afternoon")
+     (t "Good evening"))))
 
 (defun emacs-os--pad-str (s width)
   "Pad or truncate string S to exact display WIDTH."
-  (let ((len (length s)))
+  (let ((len (string-width s)))
     (cond
      ((< len width) (concat s (make-string (- width len) ?\s)))
-     ((> len width) (concat (substring s 0 (max 0 (- width 3))) "..."))
+     ((> len width) (concat (truncate-string-to-width s (max 0 (- width 1))) "…"))
      (t s))))
 
 (defun emacs-os--build-card-lines (title body-lines width)
-  "Return a list of strings forming a bordered card of total WIDTH."
-  (let* ((inner (- width 4))
-         (hdr (concat "╭─ " title " " (make-string (max 1 (- width (length title) 5)) ?─) "╮"))
-         (bot (concat "╰" (make-string (- width 2) ?─) "╯")))
+  "Return clean, single-border rounded card lines of exact WIDTH."
+  (let* ((inner (- width 6))
+         (rule-len (max 1 (- width (string-width title) 5)))
+         (top (concat (propertize "╭─ " 'face 'emacs-os-card-border-face)
+                      (propertize title 'face 'emacs-os-card-header-face)
+                      (propertize (concat " " (make-string rule-len ?─) "╮") 'face 'emacs-os-card-border-face)))
+         (bot (propertize (concat "╰" (make-string (- width 2) ?─) "╯") 'face 'emacs-os-card-border-face)))
     (append
-     (list (propertize hdr 'face 'emacs-os-card-header-face))
+     (list top)
      (mapcar (lambda (ln)
-               (concat (propertize "│ " 'face 'emacs-os-muted-face)
-                       (propertize (emacs-os--pad-str ln inner) 'face 'emacs-os-card-face)
-                       (propertize " │" 'face 'emacs-os-muted-face)))
+               (let ((txt (if (stringp ln) ln (car ln)))
+                     (fc (if (consp ln) (cdr ln) 'emacs-os-card-face)))
+                 (concat (propertize "│  " 'face 'emacs-os-card-border-face)
+                         (propertize (emacs-os--pad-str txt inner) 'face fc)
+                         (propertize "  │" 'face 'emacs-os-card-border-face))))
              body-lines)
-     (list (propertize bot 'face 'emacs-os-muted-face)))))
+     (list bot))))
+
+(defun emacs-os--grid-metrics ()
+  "Compute responsive `(two-col card-w grid-w)' for the active window width."
+  (let* ((avail (max 60 (window-body-width)))
+         (two-col (>= avail 82))
+         (card-w (if two-col (min 43 (max 36 (/ (- avail 8) 2))) (min 68 (- avail 4))))
+         (grid-w (if two-col (+ (* 2 card-w) 2) card-w)))
+    (list two-col card-w grid-w)))
 
 (defun emacs-os--insert-card-pair (left-title left-lines right-title right-lines)
-  "Insert two cards side by side sized dynamically to the active window width."
-  (let* ((avail (max 60 (window-body-width)))
-         (two-col (>= avail 88))
-         (w (if two-col (min 48 (max 38 (/ (- avail 7) 2))) (min 68 (- avail 4))))
-         (h (max (length left-lines) (length right-lines) 3))
-         (l-pad (append left-lines (make-list (max 0 (- h (length left-lines))) "")))
-         (r-pad (append right-lines (make-list (max 0 (- h (length right-lines))) ""))))
+  "Insert two balanced cards sized dynamically to the active window width."
+  (pcase-let* ((`(,two-col ,w ,_grid) (emacs-os--grid-metrics))
+               (h (max (length left-lines) (length right-lines) 3))
+               (l-pad (append left-lines (make-list (max 0 (- h (length left-lines))) "")))
+               (r-pad (append right-lines (make-list (max 0 (- h (length right-lines))) ""))))
     (if two-col
         (let ((lc (emacs-os--build-card-lines left-title l-pad w))
               (rc (emacs-os--build-card-lines right-title r-pad w)))
@@ -77,137 +97,139 @@
         (insert "  " ln "\n"))
       (insert "\n"))))
 
-(defun emacs-os--insert-app-dock ()
-  "Insert clickable quick-launch app pills across two balanced rows."
-  (dolist (row '((("Search (Ctrl+K)" . emacs-os-palette-open)
-                  ("Files" . emacs-os-files-open)
-                  ("Tasks" . emacs-os-tasks-open)
+(defun emacs-os--insert-spotlight-bar (grid-w)
+  "Insert a clean Spotlight-style search pill aligned to GRID-W."
+  (let* ((bar-w (max 48 (- grid-w 4)))
+         (left-txt "  Search apps, files, tasks, or commands…")
+         (right-txt "Ctrl+K / Cmd+K  ")
+         (gap (max 2 (- bar-w (string-width left-txt) (string-width right-txt))))
+         (label (concat left-txt (make-string gap ?\s) right-txt)))
+    (insert "  ")
+    (insert-text-button label
+                        'face 'emacs-os-search-face
+                        'action (lambda (_) (emacs-os-palette-open)))
+    (insert "\n\n")))
+
+(defun emacs-os--insert-primary-dock ()
+  "Insert a single uncluttered row of essential daily apps."
+  (insert "  ")
+  (dolist (spec '(("Files" . emacs-os-files-open)
                   ("Notes" . emacs-os-notes-new)
+                  ("Tasks" . emacs-os-tasks-open)
                   ("Mail" . emacs-os-mail-open)
                   ("Calendar" . emacs-os-calendar-open)
-                  ("Browser" . emacs-os-browser-open))
-                 (("Terminal" . emacs-os-terminal-open)
-                  ("Calc" . emacs-os-calc-open)
-                  ("Clipboard" . emacs-os-clipboard-open)
-                  ("App Store" . emacs-os-store-open)
-                  ("Task Manager" . emacs-os-taskman-open)
-                  ("Diagnostics" . emacs-os-diagnostics-open)
-                  ("Settings" . emacs-os-settings-open))))
-    (insert "  ")
-    (dolist (spec row)
-      (insert-text-button (format " %s " (car spec))
-                          'face 'emacs-os-button-face
-                          'action (lambda (_) (when (fboundp (cdr spec)) (funcall (cdr spec)))))
-      (insert " "))
-    (insert "\n"))
-  (insert "\n"))
+                  ("Browser" . emacs-os-browser-open)
+                  ("Terminal" . emacs-os-terminal-open)
+                  ("Settings" . emacs-os-settings-open)))
+    (insert-text-button (format " %s " (car spec))
+                        'face 'emacs-os-button-face
+                        'action (lambda (_) (when (fboundp (cdr spec)) (funcall (cdr spec)))))
+    (insert " "))
+  (insert "\n\n"))
 
 (defun emacs-os-dashboard-render ()
-  "Render the 7 live widgets and quick launcher into `*Emacs OS Home*'."
+  "Render the calm, minimal Home Dashboard into `*Emacs OS Home*'."
   (let ((buf (get-buffer-create "*Emacs OS Home*")))
     (with-current-buffer buf
       (unless (derived-mode-p 'emacs-os-dashboard-mode)
         (emacs-os-dashboard-mode))
       (let* ((inhibit-read-only t)
+             (grid-w (nth 2 (emacs-os--grid-metrics)))
              (session (emacs-os-rpc-safe "session.status"))
              (active (alist-get 'active session))
              (user-name (or (alist-get 'display_name active) "Local User"))
-             (metrics (emacs-os-rpc-safe "system.metrics"))
              (tasks (emacs-os-rpc-safe "tasks.list"))
              (mail (emacs-os-rpc-safe "mail.list"))
              (events (emacs-os-rpc-safe "calendar.list"))
-             (sync (emacs-os-rpc-safe "sync.status"))
              (widgets (emacs-os-rpc-safe "widgets.get"))
              (open-tasks (cl-remove-if (lambda (c) (equal (alist-get 'bucket c) "Done")) tasks))
              (unread-mail (length (cl-remove-if-not (lambda (m) (alist-get 'unread m)) mail)))
              (note-widget (cl-find-if (lambda (w) (equal (alist-get 'kind w) "note")) widgets))
-             (note-txt (or (alist-get 'note_text note-widget) "Capture quick thoughts inside your enclave.")))
+             (note-txt (or (alist-get 'note_text note-widget) "Capture quick thoughts here.")))
         (erase-buffer)
         (insert "\n")
-        (insert (propertize (format "  Welcome back, %s   " user-name) 'face 'emacs-os-title-face))
-        (dolist (th '(obsidian alabaster nordic high-contrast))
-          (insert-text-button (format " %s " th)
-                              'face (if (eq emacs-os-current-theme th)
-                                        'emacs-os-bar-active-face
-                                      'emacs-os-button-face)
-                              'action (let ((target th))
-                                        (lambda (_)
-                                          (emacs-os-apply-theme target)
-                                          (emacs-os-dashboard-render))))
-          (insert " "))
-        (insert "\n")
-        (insert (propertize (format "  Emacs OS %s  |  %s  |  ISO Week W%s  |  %s  |  Sync: %s\n\n"
-                                    (if (fboundp 'emacs-os-version) (emacs-os-version) "0.2.3")
-                                    (if (display-graphic-p) "GUI" "TUI")
-                                    (format-time-string "%V")
-                                    (format-time-string "%A, %d %B %Y  %H:%M")
-                                    (or (alist-get 'state sync) "local"))
-                            'face 'emacs-os-muted-face))
+        (insert "  " (propertize (format "%s, %s" (emacs-os--greeting) user-name)
+                                 'face 'emacs-os-title-face)
+                "\n")
+        (insert "  " (propertize (format "%s  ·  ISO Week W%s\n\n"
+                                         (format-time-string "%A, %d %B %Y  ·  %H:%M")
+                                         (format-time-string "%V"))
+                                 'face 'emacs-os-muted-face))
 
-        (emacs-os--insert-app-dock)
+        (emacs-os--insert-spotlight-bar grid-w)
+        (emacs-os--insert-primary-dock)
 
-        ;; Row 1: Clock & Calendar | Kanban Tasks
+        ;; Row 1: Today & Schedule | Tasks
         (emacs-os--insert-card-pair
-         "Clock & Calendar"
-         (list (format "Time: %s  (ISO W%s)" (format-time-string "%H:%M:%S %z") (format-time-string "%V"))
-               (format "Date: %s" (format-time-string "%A, %d %B %Y"))
-               (format "Agenda: %d scheduled event(s)" (length events)))
-         (format "Kanban Tasks (%d open)" (length open-tasks))
+         "Today"
+         (list (cons (format-time-string "%H:%M  (%A, %d %b)") 'emacs-os-accent-face)
+               (cons (if (null events)
+                         "No events scheduled today."
+                       (format "%d event(s) on your calendar" (length events)))
+                     'emacs-os-muted-face)
+               (cons "c Calculator  ·  w Weather" 'emacs-os-muted-face))
+         (format "Tasks (%d open)" (length open-tasks))
          (if (null open-tasks)
-             '("All caught up! No pending tasks.")
+             (list (cons "All caught up." 'emacs-os-success-face)
+                   (cons "Press t to open your Kanban board." 'emacs-os-muted-face))
            (mapcar (lambda (c)
-                     (format "[%s] %s" (alist-get 'bucket c) (alist-get 'title c)))
+                     (cons (format "● %s" (alist-get 'title c)) 'emacs-os-card-face))
                    (seq-take open-tasks 3))))
 
-        ;; Row 2: Mail & Comms | Quick Scratch Note
+        ;; Row 2: Inbox & Notes | Quick Note
         (emacs-os--insert-card-pair
-         (format "Mail & Messages (%d unread)" unread-mail)
+         (format "Inbox (%d unread)" unread-mail)
          (if (null mail)
-             '("Inbox empty. Drafts stay local until sent.")
+             (list (cons "Inbox zero." 'emacs-os-success-face)
+                   (cons "Press m to compose or check mail." 'emacs-os-muted-face))
            (mapcar (lambda (m)
-                     (format "%s %s" (if (alist-get 'unread m) "*" " ") (alist-get 'subject m)))
+                     (cons (format "%s %s"
+                                   (if (alist-get 'unread m) "●" "○")
+                                   (alist-get 'subject m))
+                           (if (alist-get 'unread m) 'emacs-os-card-face 'emacs-os-muted-face)))
                    (seq-take mail 3)))
          "Quick Note"
-         (seq-take (split-string note-txt "\n") 3))
+         (mapcar (lambda (ln) (cons ln 'emacs-os-card-face))
+                 (seq-take (split-string note-txt "\n") 3)))
 
-        ;; Row 3: Weather | Workspace System Telemetry
-        (emacs-os--insert-card-pair
-         "Weather (Bright Sky / DWD)"
-         '("Privacy-preserving weather (0.01 deg, no key)."
-           "Use Command Palette -> Weather to refresh."
-           "Honors workspace policy weather=block.")
-         "Workspace System"
-         (if metrics
-             (list (format "Daemon PID: %s  Uptime: %ss  Apps: %s"
-                           (alist-get 'daemon_pid metrics)
-                           (alist-get 'uptime_seconds metrics)
-                           (alist-get 'managed_processes metrics))
-                   (format "Enclave Disk: %.1f KB"
-                           (/ (float (or (alist-get 'workspace_bytes metrics) 0)) 1024.0))
-                   (format "Target: %s / %s"
-                           (alist-get 'platform metrics)
-                           (alist-get 'arch metrics)))
-           '("Standalone Emacs mode (daemon offline).")))
-
+        ;; Subtle footer utility links (no button soup)
         (insert "  ")
-        (insert-text-button " Edit Note " 'face 'emacs-os-button-face
+        (insert-text-button "Edit Note" 'face 'emacs-os-muted-face
                             'action (lambda (_) (emacs-os-dashboard-edit-note)))
-        (insert " ")
-        (insert-text-button " Weather " 'face 'emacs-os-button-face
+        (insert (propertize "   ·   " 'face 'emacs-os-muted-face))
+        (insert-text-button "Weather" 'face 'emacs-os-muted-face
                             'action (lambda (_) (emacs-os-weather-refresh)))
-        (insert " ")
-        (insert-text-button " Assistant (Ctrl+Alt+C) " 'face 'emacs-os-button-face
+        (insert (propertize "   ·   " 'face 'emacs-os-muted-face))
+        (insert-text-button (format "Theme: %s" emacs-os-current-theme)
+                            'face 'emacs-os-muted-face
+                            'action (lambda (_) (emacs-os-cycle-theme)))
+        (insert (propertize "   ·   " 'face 'emacs-os-muted-face))
+        (insert-text-button "Assistant" 'face 'emacs-os-muted-face
                             'action (lambda (_) (emacs-os-assistant-open)))
-        (insert " ")
-        (insert-text-button " Shortcuts (Ctrl+Alt+/) " 'face 'emacs-os-button-face
+        (insert (propertize "   ·   " 'face 'emacs-os-muted-face))
+        (insert-text-button "Shortcuts (F1)" 'face 'emacs-os-muted-face
                             'action (lambda (_) (emacs-os-shortcuts-open)))
         (insert "\n")
         (goto-char (point-min))))
     buf))
 
+(defvar-local emacs-os--last-render-width nil)
+
+(defun emacs-os--dashboard-on-resize (frame)
+  "Re-render Home Dashboard smoothly when FRAME width changes."
+  (when-let* ((buf (get-buffer "*Emacs OS Home*"))
+              (win (get-buffer-window buf frame)))
+    (let ((w (window-body-width win)))
+      (with-current-buffer buf
+        (unless (equal w emacs-os--last-render-width)
+          (setq emacs-os--last-render-width w)
+          (with-selected-window win
+            (emacs-os-dashboard-render)))))))
+
 (defun emacs-os-dashboard-open ()
   "Switch to the Emacs OS Home Dashboard."
   (interactive)
+  (add-hook 'window-size-change-functions #'emacs-os--dashboard-on-resize)
   (let ((buf (emacs-os-dashboard-render)))
     (switch-to-buffer buf)))
 
@@ -215,7 +237,7 @@
   "Refresh all live widgets on the Home Dashboard."
   (interactive)
   (emacs-os-dashboard-render)
-  (message "Dashboard refreshed."))
+  (message "Refreshed."))
 
 (defun emacs-os-dashboard-edit-note ()
   "Edit the Quick Note widget and persist it to the enclave."

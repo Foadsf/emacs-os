@@ -59,7 +59,7 @@
                                      #'emacs-os-tasks-open))
                              tasks))
          (all (append emacs-os-palette-commands task-items buf-items))
-         (choice (completing-read "Emacs OS Command Palette (Ctrl+K): "
+         (choice (completing-read "Search Emacs OS: "
                                   (mapcar #'car all) nil t)))
     (when-let ((fn (cdr (assoc choice all))))
       (if (commandp fn)
@@ -75,7 +75,7 @@
     (if (null hits)
         (message "No matching files for '%s'." q)
       (let* ((choices (mapcar (lambda (h)
-                                (cons (format "%s  —  %s"
+                                (cons (format "%s  |  %s"
                                               (alist-get 'rel_path h)
                                               (replace-regexp-in-string
                                                "[\r\n]+" " "
