@@ -137,10 +137,23 @@ def stage_runtime(
     if strip_bin:
         subprocess.call([str(strip_bin), "--strip-debug", str(emacs_dst)])
 
-    # Copy emacs.pdmp
-    pdmp_candidates = list(prefix.rglob("emacs.pdmp"))
-    if pdmp_candidates:
-        shutil.copy2(pdmp_candidates[0], bin_dir / "emacs.pdmp")
+    # Copy pre-dumped *.pdmp (make install names it emacs-<fingerprint>.pdmp under libexec/)
+    pdmp_candidates = [
+        p for p in prefix.rglob("*.pdmp")
+        if p.is_file() and "bootstrap" not in p.name.lower()
+    ]
+    if not pdmp_candidates:
+        pdmp_candidates = [p for p in prefix.rglob("*.pdmp") if p.is_file()]
+    if not pdmp_candidates:
+        raise FileNotFoundError(
+            f"No pre-dumped *.pdmp file found under {prefix}; refusing to package undumped Emacs"
+        )
+    pdmp_candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+    shutil.copy2(pdmp_candidates[0], bin_dir / "emacs.pdmp")
+    print(
+        f"Bundled pdmp: {pdmp_candidates[0].name} -> bin/emacs.pdmp "
+        f"({pdmp_candidates[0].stat().st_size / (1024 * 1024):.2f} MiB)"
+    )
 
     # Copy emacs-os-daemon
     shutil.copy2(daemon_bin, bin_dir / f"emacs-os-daemon{ext}")
@@ -163,6 +176,8 @@ def stage_runtime(
         stage / "share" / "emacs" / "lisp",
         ignore=shutil.ignore_patterns("*.el~", "#*#", ".#*"),
     )
+    if not (stage / "share" / "emacs" / "lisp" / "emacs-os" / "emacs-os-boot.el").is_file():
+        raise FileNotFoundError("lisp/emacs-os/emacs-os-boot.el missing from staged monolith")
     # Ensure subdirs.el exists so EMACSLOADPATH discovers all lisp subdirectories portably.
     subdirs_dst = stage / "share" / "emacs" / "lisp" / "subdirs.el"
     if not subdirs_dst.exists():

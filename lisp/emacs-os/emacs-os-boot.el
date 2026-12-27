@@ -26,6 +26,10 @@
   (emacs-os-recovery-autosave)
   t)
 
+(defun display-startup-echo-area-message ()
+  "Keep the startup echo area clean in Emacs OS."
+  (message ""))
+
 (defun emacs-os-start ()
   "Boot the Emacs OS workspace shell across GUI and TUI frames."
   (interactive)

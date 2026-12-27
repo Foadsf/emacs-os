@@ -46,10 +46,11 @@ def main() -> int:
             "(progn "
             "(require 'gnutls) "
             "(require 'emacs-os-boot) "
-            "(emacs-os-daemon-start) "
+            "(emacs-os-start) "
             "(let ((h (emacs-os-rpc \"system.health\"))) "
-            f"(write-region (format \"PORTABLE_OK ver=%s gnutls=%S sqlite=%S daemon=%S\\n\" "
-            "(emacs-os-version) (gnutls-available-p) (sqlite-available-p) (alist-get 'ok h)) "
+            f"(write-region (format \"PORTABLE_OK ver=%s pdmp=%S gnutls=%S sqlite=%S daemon=%S buf=%s keys=%S\\n\" "
+            "(emacs-os-version) (not (null (member \"--dump-file\" command-line-args))) "
+            "(gnutls-available-p) (sqlite-available-p) (alist-get 'ok h) (buffer-name) emacs-os-keymap-profile) "
             f"nil \"{out_file.as_posix()}\")) "
             "(emacs-os-daemon-stop)) "
             f"(error (write-region (format \"PROBE_ERR: %S\\n\" err) nil \"{out_file.as_posix()}\")))"
@@ -58,12 +59,16 @@ def main() -> int:
         print("CLEAN_BATCH rc=", r3.returncode)
         if r3.stderr.strip():
             print("BATCH_STDERR:", r3.stderr.strip())
+        if "Loading loadup.el" in (r3.stdout + r3.stderr):
+            print("FAIL: monolith booted undumped via loadup.el (missing emacs.pdmp)!")
+            return 1
         if not out_file.exists():
             print("FAIL: probe output file was not written under bare PATH!")
             return 1
         txt = out_file.read_text(encoding="utf-8").strip()
         print("PROBE:", txt)
-        if not txt.startswith("PORTABLE_OK"):
+        if not txt.startswith("PORTABLE_OK") or "pdmp=t" not in txt or "buf=*Emacs OS Home*" not in txt:
+            print("FAIL: expected pdmp=t and buf=*Emacs OS Home*!")
             return 1
     return 0
 
