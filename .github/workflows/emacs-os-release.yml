@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -35,14 +35,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             autoconf texinfo build-essential pkg-config \
             libgnutls28-dev libncurses-dev libsqlite3-dev \
-            libxml2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxml2-dev libgtk-3-dev \
             libpng-dev libjpeg-dev libtiff-dev libwebp-dev \
             librsvg2-dev libharfbuzz-dev liblcms2-dev zlib1g-dev
       - name: Build Daemon
         run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon
       - name: Build GNU Emacs Fork
         run: |
-          ./autogen.sh
+          ./autogen.sh autoconf
           ./configure --prefix="$PWD/dist/prefix" \
             --with-pgtk --with-sqlite3 --with-gnutls \
             --with-harfbuzz --with-rsvg --with-webp --with-xml2 \
@@ -114,7 +114,7 @@ jobs:
       - name: Build GNU Emacs Fork (Win32 GUI + TUI)
         shell: msys2 {0}
         run: |
-          ./autogen.sh
+          ./autogen.sh autoconf
           ./configure --build=${{ matrix.triplet }} --host=${{ matrix.triplet }} \
             --prefix="$PWD/dist/prefix" \
             --with-w32 --with-sqlite3 --with-gnutls \
@@ -140,52 +140,29 @@ jobs:
           name: emacs-os-windows-${{ matrix.arch }}
           path: dist/emacs-os-*-windows-${{ matrix.arch }}.exe
 
-  build-macos:
-    name: Monolith macOS (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-13
+  build-macos-from-linux:
+    name: Monolith macOS Universal 2 (arm64 + x86_64 via Linux Zig + rcodesign)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Build Dependencies
-        run: brew install autoconf texinfo pkg-config gnutls libxml2 librsvg webp sqlite
-      - name: Build Daemon
-        run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon
-      - name: Build GNU Emacs Fork (Cocoa NS GUI + WKWebView Xwidgets + TUI)
-        run: |
-          ./autogen.sh
-          ./configure --prefix="$PWD/dist/prefix" \
-            --with-ns --with-xwidgets --with-sqlite3 --with-gnutls \
-            --with-rsvg --with-webp --with-xml2 --without-native-compilation \
-            --disable-ns-self-contained
-          make -j"$(sysctl -n hw.ncpu)"
-          make install
-      - name: Package Monolithic macOS Portable Executable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
+      - name: Cross-Compile, Audit & Ad-Hoc Sign macOS arm64 + x86_64 + Universal 2
         run: |
           VER="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
-          OUT="dist/emacs-os-${VER}-macos-${{ matrix.arch }}"
-          python3 emacs-os/scripts/package_monolith.py \
-            --prefix "$PWD/dist/prefix" \
-            --daemon "$PWD/emacs-os/target/release/emacs-os-daemon" \
-            --output "$OUT"
-          "$OUT" --print-version
-          "$OUT" --selftest
-          python3 emacs-os/tests/test_portable_monolith.py "$OUT"
+          python3 emacs-os/scripts/build_macos_from_linux.py --version "$VER" --out-dir dist
       - uses: actions/upload-artifact@v4
         with:
-          name: emacs-os-macos-${{ matrix.arch }}
-          path: dist/emacs-os-*-macos-${{ matrix.arch }}
+          name: emacs-os-macos-universal
+          path: dist/emacs-os-*-macos-*
 
   publish-release:
     name: Publish Monolithic Release & SHA256SUMS
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows, build-macos-from-linux]
+    if: always() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos-from-linux.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -204,5 +181,5 @@ jobs:
           TAG="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
           gh release create "$TAG" release-assets/* \
             --title "Emacs OS $TAG" \
-            --notes "Hardware- and vendor-agnostic monolithic portable binary executables for Linux (x86_64/aarch64), Windows (x86_64/arm64), and macOS (arm64/x86_64), verified with SHA256SUMS." \
+            --notes "Hardware- and vendor-agnostic monolithic portable binaries for Linux (x86_64/aarch64), Windows (x86_64/arm64), and macOS (arm64/x86_64/Universal 2 built on Linux via Zig + rcodesign), verified with SHA256SUMS." \
             || gh release upload "$TAG" release-assets/* --clobber

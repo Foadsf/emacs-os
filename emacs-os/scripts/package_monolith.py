@@ -125,7 +125,7 @@ def stage_runtime(
     shutil.copytree(
         lisp_src,
         stage / "share" / "emacs" / "lisp",
-        ignore=shutil.ignore_patterns("*.el~", "#*#", ".#*", "*.elc"),
+        ignore=shutil.ignore_patterns("*.el~", "#*#", ".#*"),
     )
     # Ensure subdirs.el exists so EMACSLOADPATH discovers all lisp subdirectories portably.
     subdirs_dst = stage / "share" / "emacs" / "lisp" / "subdirs.el"

@@ -14,6 +14,61 @@
   "Non-nil suppresses transient toast banners while still logging alerts.")
 
 (defvar emacs-os-notification-seq 0)
+(defvar emacs-os--toast-frame nil "Floating GUI child-frame toast overlay.")
+(defvar emacs-os--toast-timer nil "Auto-dismiss timer for toast child-frame.")
+
+(defun emacs-os--hide-toast-frame ()
+  "Dismiss floating GUI toast child-frame if visible."
+  (when (and emacs-os--toast-frame (frame-live-p emacs-os--toast-frame))
+    (make-frame-invisible emacs-os--toast-frame)))
+
+(defun emacs-os--show-toast-hud (app title body level)
+  "Display a non-focus-stealing floating toast child-frame in GUI mode."
+  (when (and (display-graphic-p) (not noninteractive))
+    (let* ((buf (get-buffer-create " *emacs-os-toast*"))
+           (accent-face (pcase level
+                          ('error 'emacs-os-danger-face)
+                          ('warning 'emacs-os-warning-face)
+                          ('success 'emacs-os-success-face)
+                          (_ 'emacs-os-accent-face)))
+           (bg (emacs-os-color 'surface))
+           (border (emacs-os-color 'accent)))
+      (with-current-buffer buf
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (setq-local mode-line-format nil
+                      header-line-format nil
+                      cursor-type nil)
+          (insert (propertize (format " %s  •  %s\n" app title) 'face accent-face))
+          (insert (propertize (format " %s" (truncate-string-to-width body 46 nil nil "..."))
+                              'face 'emacs-os-muted-face))))
+      (unless (and emacs-os--toast-frame (frame-live-p emacs-os--toast-frame))
+        (setq emacs-os--toast-frame
+              (make-frame `((parent-frame . ,(selected-frame))
+                            (no-accept-focus . t)
+                            (no-focus-on-map . t)
+                            (minibuffer . nil)
+                            (undecorated . t)
+                            (width . 50)
+                            (height . 3)
+                            (internal-border-width . 2)
+                            (left-fringe . 0)
+                            (right-fringe . 0)
+                            (vertical-scroll-bars . nil)
+                            (menu-bar-lines . 0)
+                            (tool-bar-lines . 0)
+                            (tab-bar-lines . 0)
+                            (visibility . nil)))))
+      (modify-frame-parameters
+       emacs-os--toast-frame
+       `((background-color . ,bg)
+         (internal-border-color . ,border)
+         (top . 42)
+         (left . ,(- (frame-pixel-width) 440))))
+      (set-window-buffer (frame-root-window emacs-os--toast-frame) buf)
+      (make-frame-visible emacs-os--toast-frame)
+      (when emacs-os--toast-timer (cancel-timer emacs-os--toast-timer))
+      (setq emacs-os--toast-timer (run-at-time 4 nil #'emacs-os--hide-toast-frame)))))
 
 (defun emacs-os-notify (app title body &optional level)
   "Record a notification from APP with TITLE and BODY, and display a toast."
@@ -29,12 +84,13 @@
     (when (> (length emacs-os-notifications) 100)
       (setq emacs-os-notifications (seq-take emacs-os-notifications 100)))
     (unless emacs-os-focus-assist
+      (emacs-os--show-toast-hud app title body level)
       (let ((prefix (pcase level
                       ('error "[!]")
                       ('warning "[~]")
                       ('success "[+]")
                       (_ "[i]"))))
-        (message "%s %s: %s — %s" prefix app title body)))
+        (message "%s %s: %s - %s" prefix app title body)))
     (when (get-buffer "*Emacs OS Notifications*")
       (emacs-os-notifications-render))
     item))

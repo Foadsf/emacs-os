@@ -29,14 +29,12 @@
   (let ((alerts (emacs-os-unread-notification-count))
         (dnd (if emacs-os-focus-assist " DND" "")))
     (concat
-     (propertize " [Ctrl+K Search] " 'face 'emacs-os-kbd-face)
-     "  "
      (if (> alerts 0)
-         (propertize (format " [%d Alerts] " alerts) 'face 'emacs-os-warning-face)
-       (propertize " [0 Alerts] " 'face 'emacs-os-muted-face))
+         (propertize (format " %d Alerts " alerts) 'face 'emacs-os-warning-face)
+       (propertize " 0 Alerts " 'face 'emacs-os-muted-face))
      (propertize dnd 'face 'emacs-os-warning-face)
-     "  "
-     (propertize (format-time-string "W%V  %a %d %b  %H:%M ") 'face 'emacs-os-accent-face))))
+     " "
+     (propertize (format-time-string "W%V %a %d %b %H:%M ") 'face 'emacs-os-accent-face))))
 
 (defun emacs-os-workspaces-init ()
   "Initialize virtual desktops, top bar, mode-line, and layout history."

@@ -285,6 +285,88 @@ pub fn check_github_update(repo: &str, current_version: &str) -> Result<serde_js
         "current_version": current_version,
         "latest_version": latest_tag,
         "update_available": update_available,
-        "release_url": v["html_url"].as_str().unwrap_or("")
+        "release_url": v["html_url"].as_str().unwrap_or(""),
+        "assets": v["assets"]
+    }))
+}
+
+/// Download a release binary + SHA256SUMS, verify digest and `--print-version` probe,
+/// and stage it inside `<data_root>/updates/` without ever executing an unverified file.
+pub fn stage_verified_update(
+    data_root: &Path,
+    binary_url: &str,
+    sums_url: &str,
+    asset_name: &str,
+) -> Result<serde_json::Value, String> {
+    if !binary_url.starts_with("https://") || !sums_url.starts_with("https://") {
+        return Err("Refusing non-HTTPS update URL".into());
+    }
+    let sums_text = ureq::get(sums_url)
+        .set("User-Agent", "emacs-os-updater")
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|e| format!("Failed to fetch SHA256SUMS: {}", e))?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+
+    let expected = sums_text
+        .lines()
+        .find_map(|ln| {
+            let mut it = ln.split_whitespace();
+            let hash = it.next()?;
+            let name = it.next()?.trim_start_matches('*');
+            if name == asset_name {
+                Some(hash.to_string())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("Asset '{}' not listed in SHA256SUMS", asset_name))?;
+
+    let resp = ureq::get(binary_url)
+        .set("User-Agent", "emacs-os-updater")
+        .timeout(std::time::Duration::from_secs(120))
+        .call()
+        .map_err(|e| format!("Failed to download update binary: {}", e))?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(256 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "Update SHA-256 mismatch: expected {}, got {}",
+            expected, actual
+        ));
+    }
+
+    let updates_dir = data_root.join("updates");
+    fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+    let staged = updates_dir.join(asset_name);
+    crate::enclave::atomic_write(&staged, &bytes)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+    }
+
+    // Verify the staged executable reports its version via --print-version.
+    let probe = Command::new(&staged)
+        .arg("--print-version")
+        .output()
+        .map_err(|e| format!("Failed to probe staged update binary: {}", e))?;
+    if !probe.status.success() {
+        let _ = fs::remove_file(&staged);
+        return Err("Staged update binary failed --print-version probe; deleted.".into());
+    }
+    let probed_version = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    Ok(serde_json::json!({
+        "staged_path": staged.to_string_lossy(),
+        "sha256": actual,
+        "probed_version": probed_version,
+        "verified": true
     }))
 }

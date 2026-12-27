@@ -13,10 +13,10 @@
 (ert-deftest emacs-os-test-c-primitives ()
   "Verify surgical C-core primitives are compiled into this GNU Emacs binary."
   (should (fboundp 'emacs-os-version))
-  (should (string= (emacs-os-version) "0.1.0"))
+  (should (string= (emacs-os-version) "0.2.0"))
   (should (fboundp 'emacs-os-runtime-info))
   (let ((info (emacs-os-runtime-info)))
-    (should (equal (alist-get 'version info) "0.1.0"))))
+    (should (equal (alist-get 'version info) "0.2.0"))))
 
 (ert-deftest emacs-os-test-themes-and-night-light ()
   "Verify all 4 themes and Night Light toggle cleanly without errors."

@@ -7,6 +7,7 @@
 
 (require 'cl-lib)
 (require 'emacs-os-theme)
+(require 'emacs-os-graphics)
 (require 'emacs-os-client)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
@@ -38,11 +39,14 @@
     (when emacs-os-recovery-timer (cancel-timer emacs-os-recovery-timer))
     (setq emacs-os-recovery-timer
           (run-with-idle-timer 10 t #'emacs-os-recovery-autosave))
-    (emacs-os-notify "Emacs OS" "Workspace Ready"
-                     (format "Running in %s mode. Press Ctrl+K for Command Palette."
-                             (if (display-graphic-p) "GUI" "TUI"))
-                     'success)
-    (emacs-os-dashboard-open)))
+    (emacs-os-dashboard-open)
+    (redisplay t)
+    (run-at-time 0.4 nil
+                 (lambda ()
+                   (emacs-os-notify "Emacs OS" "Workspace Ready"
+                                    (format "Running in %s mode. Press Ctrl+K for Command Palette."
+                                            (if (display-graphic-p) "GUI" "TUI"))
+                                    'success)))))
 
 (provide 'emacs-os-boot)
 ;;; emacs-os-boot.el ends here

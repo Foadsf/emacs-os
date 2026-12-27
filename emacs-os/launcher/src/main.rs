@@ -212,6 +212,15 @@ fn find_emacs_binary(root: &Path) -> PathBuf {
             root.join("src").join("emacs.exe"),
             root.join("emacs.exe"),
         ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            root.join("bin").join("emacs"),
+            root.join("src").join("emacs"),
+            root.join("emacs"),
+            PathBuf::from("/Applications/Emacs.app/Contents/MacOS/Emacs"),
+            PathBuf::from("/opt/homebrew/bin/emacs"),
+            PathBuf::from("/usr/local/bin/emacs"),
+        ]
     } else {
         vec![
             root.join("bin").join("emacs"),

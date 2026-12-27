@@ -188,6 +188,18 @@
 (defun emacs-os-scale-decrease () (interactive) (emacs-os-scale-adjust -1))
 (defun emacs-os-scale-reset () (interactive) (emacs-os-scale-adjust 0))
 
+(defun emacs-os--apply-modern-typography ()
+  "Select a crisp modern monospace font when running in GUI frames."
+  (when (display-graphic-p)
+    (let ((preferred '("Cascadia Code" "JetBrains Mono" "Fira Code" "SF Mono"
+                       "IBM Plex Mono" "Consolas" "DejaVu Sans Mono")))
+      (when-let ((font (cl-find-if (lambda (f) (find-font (font-spec :name f))) preferred)))
+        (set-face-attribute 'default nil :family font :height 112)))
+    (setq-default line-spacing 0.16)
+    (modify-all-frames-parameters '((internal-border-width . 14)
+                                    (left-fringe . 8)
+                                    (right-fringe . 8)))))
+
 (defun emacs-os-configure-chrome ()
   "Configure clean, clutter-free chrome for both GUI and TUI frames."
   (when (fboundp 'tool-bar-mode) (tool-bar-mode -1))
@@ -205,6 +217,7 @@
   (when (fboundp 'window-divider-mode) (window-divider-mode 1))
   (when (and (display-graphic-p) (fboundp 'pixel-scroll-precision-mode))
     (pixel-scroll-precision-mode 1))
+  (emacs-os--apply-modern-typography)
   (unless (display-graphic-p)
     (when (fboundp 'xterm-mouse-mode) (xterm-mouse-mode 1))
     ;; Crisp Unicode vertical separator in TUI frames.

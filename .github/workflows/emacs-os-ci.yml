@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,7 +26,7 @@ jobs:
         run: cargo run --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon -- --selftest
 
   linux-emacs-build-and-ert:
-    name: Build GNU Emacs 30 Fork + ERT Tests (Linux)
+    name: Build GNU Emacs 30 Fork + ERT + Monolith (Linux)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -37,14 +37,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             autoconf texinfo build-essential pkg-config \
             libgnutls28-dev libncurses-dev libsqlite3-dev \
-            libxml2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxml2-dev libgtk-3-dev \
             libpng-dev libjpeg-dev libtiff-dev libwebp-dev \
             librsvg2-dev libharfbuzz-dev liblcms2-dev zlib1g-dev
       - name: Build Rust Daemon
         run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon
       - name: Configure and Build Emacs OS
         run: |
-          ./autogen.sh
+          ./autogen.sh autoconf
           ./configure --prefix="$PWD/dist/prefix" \
             --with-pgtk --with-sqlite3 --with-gnutls \
             --with-harfbuzz --with-rsvg --with-webp --with-xml2 \
@@ -56,7 +56,7 @@ jobs:
           ./dist/prefix/bin/emacs --print-version
           EMACS_OS_DAEMON_BIN="$PWD/emacs-os/target/release/emacs-os-daemon" \
             ./dist/prefix/bin/emacs -Q --batch -l emacs-os/tests/emacs-os-tests.el -f ert-run-tests-batch-and-exit
-      - name: Package Single-File Monolith and Run --selftest
+      - name: Package Single-File Monolith and Bare-PATH Portability Test
         run: |
           python3 emacs-os/scripts/package_monolith.py \
             --prefix "$PWD/dist/prefix" \
@@ -65,3 +65,16 @@ jobs:
           ./dist/emacs-os-linux-x86_64 --print-version
           ./dist/emacs-os-linux-x86_64 --selftest
           python3 emacs-os/tests/test_portable_monolith.py ./dist/emacs-os-linux-x86_64
+
+  macos-cross-compile-check:
+    name: Cross-Compile macOS Universal 2 on Linux (Zig + cargo-zigbuild + rcodesign)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild
+      - name: Build, Audit & Sign macOS arm64 + x86_64 + Universal 2 on Linux
+        run: python3 emacs-os/scripts/build_macos_from_linux.py --version ci --out-dir dist

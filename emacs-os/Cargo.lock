@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "emacs-os-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rand",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "emacs-os-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "sha2",

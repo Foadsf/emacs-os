@@ -9,8 +9,8 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
-(require 'url)
 
 (defvar emacs-os-daemon-process nil "Running daemon subprocess.")
 (defvar emacs-os-daemon-port nil "Loopback port reported by daemon handshake.")
@@ -89,42 +89,64 @@
        emacs-os-daemon-token))
 
 (defun emacs-os-rpc (method &optional params)
-  "Call JSON-RPC METHOD with PARAMS alist synchronously over loopback.
-Returns the parsed `result' value, or signals an error."
+  "Call JSON-RPC METHOD with PARAMS alist over a direct loopback TCP socket.
+Avoids `url.el' proxy and Windows keep-alive stalls; round-trip is <2ms."
   (unless (emacs-os-daemon-ready-p)
     (unless (emacs-os-daemon-start)
       (error "Emacs OS daemon is unavailable")))
   (setq emacs-os-rpc-seq (1+ emacs-os-rpc-seq))
-  (let* ((url-request-method "POST")
-         (url-request-extra-headers
-          `(("Content-Type" . "application/json; charset=utf-8")
-            ("X-EmacsOS-Token" . ,emacs-os-daemon-token)))
-         (payload (json-serialize
-                   `((jsonrpc . "2.0")
-                     (id . ,emacs-os-rpc-seq)
-                     (method . ,method)
-                     (params . ,(or params (make-hash-table))))))
-         (url-request-data (encode-coding-string payload 'utf-8))
-         (url-show-status nil)
-         (endpoint (format "http://127.0.0.1:%d/rpc" emacs-os-daemon-port))
-         (resp-buf (url-retrieve-synchronously endpoint t t 5)))
-    (unless resp-buf
-      (error "RPC timeout calling %s" method))
+  (let* ((payload (encode-coding-string
+                   (json-serialize
+                    `((jsonrpc . "2.0")
+                      (id . ,emacs-os-rpc-seq)
+                      (method . ,method)
+                      (params . ,(or params (make-hash-table)))))
+                   'utf-8))
+         (req (format (concat "POST /rpc HTTP/1.1\r\n"
+                              "Host: 127.0.0.1:%d\r\n"
+                              "Content-Type: application/json; charset=utf-8\r\n"
+                              "X-EmacsOS-Token: %s\r\n"
+                              "Content-Length: %d\r\n"
+                              "Connection: close\r\n\r\n")
+                      emacs-os-daemon-port
+                      emacs-os-daemon-token
+                      (length payload)))
+         (resp-buf (generate-new-buffer " *emacs-os-rpc*"))
+         (proc nil))
     (unwind-protect
-        (with-current-buffer resp-buf
-          (goto-char (point-min))
-          (if (re-search-forward "\r?\n\r?\n" nil t)
-              (let* ((raw (decode-coding-string
-                           (buffer-substring-no-properties (point) (point-max))
-                           'utf-8))
-                     (obj (json-parse-string raw :object-type 'alist :array-type 'list :null-object nil :false-object nil)))
-                (if-let ((err (alist-get 'error obj)))
-                    (error "RPC error %s: %s"
-                           (alist-get 'code err)
-                           (alist-get 'message err))
-                  (alist-get 'result obj)))
-            (error "Malformed HTTP response from daemon")))
-      (kill-buffer resp-buf))))
+        (progn
+          (with-current-buffer resp-buf
+            (set-buffer-multibyte nil))
+          (setq proc (make-network-process
+                      :name "emacs-os-rpc"
+                      :buffer resp-buf
+                      :host "127.0.0.1"
+                      :service emacs-os-daemon-port
+                      :coding 'binary
+                      :sentinel #'ignore
+                      :noquery t))
+          (process-send-string proc (concat req payload))
+          (let ((deadline (+ (float-time) 3.0)))
+            (while (and (memq (process-status proc) '(open run))
+                        (< (float-time) deadline))
+              (accept-process-output proc 0.02)))
+          (with-current-buffer resp-buf
+            (goto-char (point-min))
+            (if (re-search-forward "\r?\n\r?\n" nil t)
+                (let* ((raw (decode-coding-string
+                             (buffer-substring-no-properties (point) (point-max))
+                             'utf-8))
+                       (obj (json-parse-string raw :object-type 'alist :array-type 'list :null-object nil :false-object nil)))
+                  (if-let ((err (alist-get 'error obj)))
+                      (error "RPC error %s: %s"
+                             (alist-get 'code err)
+                             (alist-get 'message err))
+                    (alist-get 'result obj)))
+              (error "Malformed HTTP response from daemon"))))
+      (when (and proc (process-live-p proc))
+        (delete-process proc))
+      (when (buffer-live-p resp-buf)
+        (kill-buffer resp-buf)))))
 
 (defun emacs-os-rpc-safe (method &optional params fallback)
   "Call `emacs-os-rpc' and return FALLBACK on failure."

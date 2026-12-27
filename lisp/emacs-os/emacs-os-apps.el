@@ -187,11 +187,20 @@
 ;; ---------------------------------------------------------------------------
 
 (defun emacs-os-open-url (url)
-  "Open URL inside Emacs OS (native xwidget WebView in GUI when compiled, else `eww')."
+  "Open URL inside Emacs OS.
+In GUI mode, prefers native xwidget WebKit or the daemon's isolated enclave
+WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
   (interactive "sURL (https://...): ")
-  (if (and (display-graphic-p) (fboundp 'xwidget-webkit-browse-url))
-      (xwidget-webkit-browse-url url)
-    (eww url)))
+  (cond
+   ((and (display-graphic-p) (fboundp 'xwidget-webkit-browse-url))
+    (xwidget-webkit-browse-url url))
+   ((and (display-graphic-p) (emacs-os-daemon-ready-p))
+    (condition-case nil
+        (let ((sess (emacs-os-rpc "webview.open" `((url . ,url)))))
+          (emacs-os-notify "WebView" "Opened in isolated enclave"
+                           (format "%s (%s)" url (alist-get 'backend sess)) 'info))
+      (error (eww url))))
+   (t (eww url))))
 
 (defun emacs-os-browser-open ()
   "Open the Web Browser & Added Web Apps launcher."

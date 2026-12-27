@@ -4,7 +4,10 @@ mod assistant;
 mod calc;
 mod enclave;
 mod productivity;
+mod protocols;
+mod pty;
 mod search;
+mod webview;
 
 use chrono::Utc;
 use rand::RngCore;
@@ -25,6 +28,9 @@ struct DaemonState {
     diagnostics: productivity::DiagnosticsLog,
     apps: apps::AppSupervisor,
     assistant: assistant::AssistantEngine,
+    protocols: protocols::ProtocolHub,
+    webview: webview::WebViewManager,
+    terminals: pty::TerminalManager,
     token: String,
 }
 
@@ -166,6 +172,9 @@ fn init_state(root: PathBuf) -> Result<DaemonState, String> {
         diagnostics,
         apps,
         assistant: assistant::AssistantEngine::new(),
+        protocols: protocols::ProtocolHub::new(),
+        webview: webview::WebViewManager::new(),
+        terminals: pty::TerminalManager::new(),
         token: generate_token(),
     })
 }
@@ -357,6 +366,137 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         "system.update.check" => {
             let repo = params["repo"].as_str().unwrap_or("Foadsf/emacs-os");
             apps::check_github_update(repo, VERSION).map_err(|e| (-32030, e))
+        }
+        "system.update.stage" => {
+            let bin_url = params["binary_url"].as_str().unwrap_or("");
+            let sums_url = params["sums_url"].as_str().unwrap_or("");
+            let asset = params["asset_name"].as_str().unwrap_or("");
+            let root = st.enclave.data_root.clone();
+            apps::stage_verified_update(&root, bin_url, sums_url, asset).map_err(|e| (-32033, e))
+        }
+
+        // OAuth2 PKCE, Mail, Calendar/ICS, Cloud Sync
+        "auth.pkce.start" => {
+            let provider = params["provider"].as_str().unwrap_or("oidc");
+            let endpoint = params["auth_endpoint"].as_str().unwrap_or("");
+            let client_id = params["client_id"].as_str().unwrap_or("");
+            let redirect_uri = params["redirect_uri"].as_str().unwrap_or("http://127.0.0.1:8765/callback");
+            let scope = params["scope"].as_str().unwrap_or("openid email profile");
+            st.protocols
+                .start_pkce(provider, endpoint, client_id, redirect_uri, scope)
+                .map(|c| json!(c))
+                .map_err(|e| (-32602, e))
+        }
+        "auth.pkce.consume" => {
+            let state = params["state"].as_str().unwrap_or("");
+            st.protocols
+                .consume_pkce(state)
+                .map(|c| json!(c))
+                .map_err(|e| (-32602, e))
+        }
+        "mail.list" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(protocols::load_mail(&m)))
+            .map_err(map_lock_err),
+        "mail.draft.create" => {
+            let to: Vec<String> = params["to"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let subject = params["subject"].as_str().unwrap_or("(No subject)");
+            let body = params["body"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| protocols::create_mail_draft(&m, to, subject, body))
+                .map(|d| json!(d))
+                .map_err(map_lock_err)
+        }
+        "calendar.list" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(protocols::load_events(&m)))
+            .map_err(map_lock_err),
+        "calendar.create" => {
+            let title = params["title"].as_str().unwrap_or("Event");
+            let start = params["start_iso"].as_str().unwrap_or("");
+            let end = params["end_iso"].as_str().unwrap_or("");
+            let loc = params["location"].as_str().unwrap_or("");
+            let notes = params["notes"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| protocols::create_event(&m, title, start, end, loc, notes))
+                .map(|e| json!(e))
+                .map_err(map_lock_err)
+        }
+        "calendar.import_ics" => {
+            let ics = params["ics"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| protocols::import_ics(&m, ics))
+                .map(|n| json!({"imported": n}))
+                .map_err(map_lock_err)
+        }
+        "sync.status" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(protocols::load_sync_profile(&m)))
+            .map_err(map_lock_err),
+        "sync.configure" => {
+            let provider = params["provider"].as_str().unwrap_or("local").to_string();
+            let remote_path = params["remote_path"].as_str().unwrap_or("").to_string();
+            let enabled = params["enabled"].as_bool().unwrap_or(true);
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let mut p = protocols::load_sync_profile(&m);
+                    p.provider = provider;
+                    p.remote_path = remote_path;
+                    p.enabled = enabled;
+                    p.state = if enabled { "synced".into() } else { "idle".into() };
+                    p.last_sync_at = Some(Utc::now().to_rfc3339());
+                    protocols::save_sync_profile(&m, &p)?;
+                    Ok(json!(p))
+                })
+                .map_err(map_lock_err)
+        }
+
+        // Isolated Native WebView Host
+        "webview.open" => {
+            let url = params["url"].as_str().unwrap_or("");
+            let title = params["title"].as_str();
+            match st.enclave.active_meta_dir().map_err(map_lock_err) {
+                Ok(meta) => st.webview.open(url, title, &meta).map(|s| json!(s)).map_err(|e| (-32040, e)),
+                Err(e) => Err(e),
+            }
+        }
+        "webview.list" => Ok(json!(st.webview.list())),
+        "webview.close" => {
+            let wid = params["id"].as_str().unwrap_or("");
+            Ok(json!({"closed": st.webview.close(wid)}))
+        }
+
+        // Managed Interactive PTY Terminals
+        "pty.spawn" => {
+            let shell = params["shell"].as_str();
+            match st.enclave.active_files_dir().map_err(map_lock_err) {
+                Ok(cwd) => st.terminals.spawn(&cwd, shell).map(|t| json!(t)).map_err(|e| (-32041, e)),
+                Err(e) => Err(e),
+            }
+        }
+        "pty.write" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            let data = params["data"].as_str().unwrap_or("");
+            st.terminals.write(tid, data).map(|n| json!({"written": n})).map_err(|e| (-32042, e))
+        }
+        "pty.read" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            st.terminals.read(tid).map(|text| json!({"output": text})).map_err(|e| (-32043, e))
+        }
+        "pty.list" => Ok(json!(st.terminals.list())),
+        "pty.close" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            Ok(json!({"closed": st.terminals.close(tid)}))
         }
 
         // Sessions & Multi-user Enclave

@@ -817,8 +817,10 @@ It is the default value of the variable `top-level'."
 						 (file-name-directory startup-lib)))))
 	    (when (and eos-dir (file-directory-p eos-dir))
 	      (add-to-list 'load-path eos-dir)))
+	  (setq inhibit-startup-screen t
+		inhibit-startup-message t)
 	  (when (require 'emacs-os-boot nil t)
-	    (emacs-os-start)))
+	    (add-hook 'window-setup-hook #'emacs-os-start t)))
 
 	;; Don't do this if we failed to create the initial frame,
 	;; for instance due to a dense colormap.
