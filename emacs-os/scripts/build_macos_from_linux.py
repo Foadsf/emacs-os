@@ -66,7 +66,7 @@ def run(cmd: list[str], env: dict[str, str] | None = None, cwd: pathlib.Path | N
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="v0.2.2")
+    ap.add_argument("--version", default="v0.2.3")
     ap.add_argument("--out-dir", type=pathlib.Path, default=ROOT / "dist")
     ap.add_argument("--tools-dir", type=pathlib.Path, default=ROOT / "dist" / ".macos-tools")
     args = ap.parse_args()
@@ -77,14 +77,23 @@ def main() -> int:
 
     env = os.environ.copy()
     env["PATH"] = f"{zig.parent}:{rcodesign.parent}:{env.get('PATH', '')}"
+    existing_rf = env.get("RUSTFLAGS", "").strip()
+    env["RUSTFLAGS"] = f"{existing_rf} -C link-arg=-Wl,-headerpad_max_install_names".strip()
 
     # 1. Cross-compile SDK-free native macOS AppKit + WKWebView helper (arm64 + x86_64) via zig cc.
     wv_src = ROOT / "emacs-os" / "macos" / "webview_helper.c"
     wv_slices: dict[str, pathlib.Path] = {}
     for arch, zig_target in [("arm64", "aarch64-macos.12.0"), ("x86_64", "x86_64-macos.12.0")]:
         out_wv = args.tools_dir / f"emacs-os-webview-{arch}"
-        run([str(zig), "cc", "-target", zig_target, "-O2", "-o", str(out_wv), str(wv_src)], env=env)
-        probs = macho.audit(out_wv)
+        run(
+            [
+                str(zig), "cc", "-target", zig_target, "-O2",
+                "-Wl,-headerpad_max_install_names",
+                "-o", str(out_wv), str(wv_src),
+            ],
+            env=env,
+        )
+        probs = macho.audit(out_wv, allowed=("/usr/lib/libSystem.B.dylib",))
         if probs:
             raise RuntimeError(f"Mach-O portability audit failed for {out_wv}: {probs}")
         print(f"Audited {out_wv.name}: {macho.describe(out_wv)}")
@@ -140,19 +149,21 @@ def main() -> int:
         out_thin = args.out_dir / f"emacs-os-{args.version}-macos-{arch}"
         shutil.copy2(built, out_thin)
         out_thin.chmod(0o755)
-        run([str(rcodesign), "sign", str(out_thin)], env=env)
         probs = macho.audit(out_thin)
         if probs:
             raise RuntimeError(f"Mach-O portability audit failed for {out_thin}: {probs}")
-        print(f"Signed & audited {out_thin.name}: {macho.describe(out_thin)}")
         launcher_slices.append(out_thin)
 
-    # 4. Merge into Universal 2 fat Mach-O executable using pure-Python macho.lipo!
+    # 4. Merge unsigned thin slices into Universal 2 fat Mach-O, then ad-hoc sign all three.
     out_univ = args.out_dir / f"emacs-os-{args.version}-macos-universal"
     macho.lipo(launcher_slices, out_univ)
     out_univ.chmod(0o755)
-    run([str(rcodesign), "sign", str(out_univ)], env=env)
-    print(f"Universal 2 macOS monolith ready: {out_univ.name}\n{macho.describe(out_univ)}")
+    for target_bin in [*launcher_slices, out_univ]:
+        run([str(rcodesign), "sign", "--binary-identifier", "org.emacs-os.app", str(target_bin)], env=env)
+        probs = macho.audit(target_bin)
+        if probs:
+            raise RuntimeError(f"Post-sign Mach-O audit failed for {target_bin}: {probs}")
+        print(f"Signed & audited {target_bin.name}:\n{macho.describe(target_bin)}")
     return 0
 
 
