@@ -4453,6 +4453,9 @@ extern bool pos_visible_p (struct window *, ptrdiff_t, int *,
 /* Defined in sqlite.c.  */
 extern void syms_of_sqlite (void);
 
+/* Defined in emacs_os_core.c.  */
+extern void syms_of_emacs_os (void);
+
 /* Defined in xsettings.c.  */
 extern void syms_of_xsettings (void);
 

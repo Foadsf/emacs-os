@@ -1,0 +1,271 @@
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use zip::ZipArchive;
+
+const MAX_XML_PART_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TEXT_INDEX_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub rel_path: String,
+    pub name: String,
+    pub ext: String,
+    pub snippet: String,
+    pub rank: f64,
+    pub modified: String,
+}
+
+pub struct SearchIndex {
+    conn: Connection,
+}
+
+impl SearchIndex {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(p) = db_path.parent() {
+            fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                rel_path UNINDEXED,
+                name,
+                ext UNINDEXED,
+                body,
+                modified UNINDEXED,
+                tokenize='unicode61'
+            );",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self { conn })
+    }
+
+    pub fn rebuild(&self, files_root: &Path) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM files_fts", [])
+            .map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        self.walk_and_index(files_root, files_root, &mut count)?;
+        Ok(count)
+    }
+
+    fn walk_and_index(&self, base: &Path, dir: &Path, count: &mut usize) -> Result<(), String> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                self.walk_and_index(base, &path, count)?;
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let body = extract_text_for_preview(&path, &ext);
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+                    .unwrap_or_default();
+                self.conn
+                    .execute(
+                        "INSERT INTO files_fts (rel_path, name, ext, body, modified) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![rel, name, ext, body, modified],
+                    )
+                    .map_err(|e| e.to_string())?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn query(&self, raw_query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+        let mut ext_filter: Option<String> = None;
+        let mut after_filter: Option<String> = None;
+        let mut terms: Vec<String> = Vec::new();
+
+        for part in raw_query.split_whitespace() {
+            if let Some(ext) = part.strip_prefix("ext:") {
+                ext_filter = Some(ext.trim_start_matches('.').to_lowercase());
+            } else if let Some(after) = part.strip_prefix("after:") {
+                after_filter = Some(after.to_string());
+            } else {
+                let clean: String = part
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
+                if !clean.is_empty() {
+                    terms.push(format!("{}*", clean));
+                }
+            }
+        }
+
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        let fts_expr = terms.join(" ");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT rel_path, name, ext, snippet(files_fts, 3, '[', ']', '...', 12), bm25(files_fts), modified
+                 FROM files_fts
+                 WHERE files_fts MATCH ?1
+                 ORDER BY bm25(files_fts)
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map(params![fts_expr, (limit.max(1).min(200)) as i64], |r| {
+                Ok(SearchHit {
+                    rel_path: r.get(0)?,
+                    name: r.get(1)?,
+                    ext: r.get(2)?,
+                    snippet: r.get(3)?,
+                    rank: r.get(4)?,
+                    modified: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            let hit = row.map_err(|e| e.to_string())?;
+            if let Some(ref ext) = ext_filter {
+                if &hit.ext != ext {
+                    continue;
+                }
+            }
+            if let Some(ref after) = after_filter {
+                if hit.modified.as_str() < after.as_str() {
+                    continue;
+                }
+            }
+            hits.push(hit);
+        }
+        Ok(hits)
+    }
+}
+
+pub fn extract_text_for_preview(path: &Path, ext: &str) -> String {
+    match ext {
+        "docx" | "xlsx" | "pptx" => extract_ooxml_text(path).unwrap_or_default(),
+        "txt" | "md" | "org" | "el" | "rs" | "c" | "h" | "py" | "js" | "ts" | "json" | "toml"
+        | "yaml" | "yml" | "csv" | "tsv" | "dat" | "ini" | "cfg" | "sh" | "ps1" | "html"
+        | "xml" | "css" | "tex" | "log" | "tjp" => read_bounded_utf8(path),
+        _ => {
+            // Heuristic: if first 4 KB has no NUL bytes, treat as plain text.
+            if let Ok(mut f) = File::open(path) {
+                let mut probe = [0u8; 4096];
+                if let Ok(n) = f.read(&mut probe) {
+                    if !probe[..n].contains(&0) {
+                        return read_bounded_utf8(path);
+                    }
+                }
+            }
+            format!("[Binary {} file]", if ext.is_empty() { "data" } else { ext })
+        }
+    }
+}
+
+fn read_bounded_utf8(path: &Path) -> String {
+    let Ok(mut f) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; MAX_TEXT_INDEX_BYTES];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+fn extract_ooxml_text(path: &Path) -> Result<String, String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    let mut arch = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    for i in 0..arch.len().min(500) {
+        let mut entry = arch.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if !name.ends_with(".xml") || entry.size() > MAX_XML_PART_BYTES {
+            continue;
+        }
+        if !(name.starts_with("word/document")
+            || name.starts_with("xl/sharedStrings")
+            || name.starts_with("ppt/slides/slide"))
+        {
+            continue;
+        }
+        let mut raw = String::new();
+        let _ = entry.read_to_string(&mut raw);
+        out.push_str(&strip_xml_tags(&raw));
+        out.push('\n');
+        if out.len() >= MAX_TEXT_INDEX_BYTES {
+            out.truncate(MAX_TEXT_INDEX_BYTES);
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn strip_xml_tags(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() / 2);
+    let mut in_tag = false;
+    for ch in xml.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_fts5_search_and_filters() {
+        let dir = tempdir().unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(
+            files.join("roadmap.org"),
+            "Portable Emacs OS architecture with SQLite FTS5 indexing and tiling workspaces.",
+        )
+        .unwrap();
+        fs::write(files.join("notes.txt"), "Shopping list: coffee beans and oat milk.").unwrap();
+
+        let idx = SearchIndex::open(&dir.path().join("search.db")).unwrap();
+        let n = idx.rebuild(&files).unwrap();
+        assert_eq!(n, 2);
+
+        let hits = idx.query("SQLite ext:org", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "roadmap.org");
+
+        let miss = idx.query("SQLite ext:txt", 10).unwrap();
+        assert!(miss.is_empty());
+    }
+}

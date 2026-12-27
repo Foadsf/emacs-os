@@ -1,0 +1,108 @@
+project emacs_os "Emacs OS - Portable GNU Emacs Fork" "0.1.0" 2026-12-26 +30d {
+  timeformat "%Y-%m-%d"
+  now 2026-12-26
+  currency "EUR"
+  workinghours mon - sun 08:00 - 20:00
+
+  scenario baseline "Baseline" {
+    scenario delayed "Delayed" {
+    }
+  }
+}
+
+resource agent "Engineering Agent" { rate 0.0 }
+resource lead "Project Lead" { rate 0.0 }
+
+task mvp "MVP - Portable GNU Emacs Workspace OS" {
+
+  task arch "Step 1-4: Architecture and MBSE Spec" {
+    effort 2h
+    allocate agent
+    complete 100
+  }
+
+  task fork "Fork GNU Emacs 30 and Repo Scaffold" {
+    effort 1h
+    allocate agent
+    depends !arch
+    complete 100
+  }
+
+  task daemon "Rust Static Async Daemon (JSON-RPC, Enclave, FTS5, Policy, Tasks, Assistant)" {
+    effort 8h
+    allocate agent
+    depends !fork
+  }
+
+  task c_core "GNU Emacs Surgical C-Core Patches (Portable Root, Version, Pre-dump)" {
+    effort 4h
+    allocate agent
+    depends !fork
+  }
+
+  task shell_elisp "Unified GUI/TUI Workspace Shell (lisp/emacs-os/*)" {
+    effort 10h
+    allocate agent
+    depends !daemon
+  }
+
+  task launcher "Monolithic Single-File Portable Launcher (SHA-256 Verified)" {
+    effort 4h
+    allocate agent
+    depends !c_core, !daemon
+  }
+
+  task local_build "Local GNU Emacs Build and Portable Packaging Verification" {
+    effort 4h
+    allocate agent
+    depends !shell_elisp, !launcher
+  }
+
+  task ci_release "Cross-Platform GitHub Actions Release Matrix (Win/Linux/macOS x64/arm64 + APE)" {
+    effort 4h
+    allocate agent
+    depends !local_build
+  }
+
+  task verify "Full Verification, Repo Hygiene Gate, and Push" {
+    effort 2h
+    allocate agent
+    depends !ci_release
+  }
+
+  task m_mvp "MVP Complete" {
+    milestone
+    depends !verify
+  }
+}
+
+task wave2 "Wave 2 - Should-Haves (Post-MVP)" {
+  depends !mvp.m_mvp
+
+  task webview2_c "Native Windows WebView2 C Xwidget Backend" {
+    effort 16h
+    allocate agent
+  }
+
+  task live_sync "Live OAuth2 PKCE Cloud Drive and Mail/Cal Sync Integration" {
+    effort 16h
+    allocate agent
+  }
+
+  task ape_tui "Cosmopolitan APE Universal TUI Binary Hardening" {
+    effort 8h
+    allocate agent
+  }
+}
+
+taskreport "WBS" {
+  formats html
+  headline "Emacs OS Work Breakdown Structure"
+  columns bsi, name, start, end, effort, complete, chart
+  scenarios baseline, delayed
+}
+
+taskreport "Schedule" {
+  formats csv
+  columns bsi, name, start, end, effort, complete
+}

@@ -1511,6 +1511,11 @@ main (int argc, char **argv)
   while (argc < old_argc && argv[argc]) argc++;
 
   skip_args = 0;
+  if (argmatch (argv, argc, "-print-version", "--print-version", 13, NULL, &skip_args))
+    {
+      puts ("0.1.0");
+      exit (0);
+    }
   if (argmatch (argv, argc, "-version", "--version", 3, NULL, &skip_args))
     only_version = true;
 
@@ -2501,6 +2506,7 @@ Using an Emacs configured with --with-x-toolkit=lucid does not have this problem
       syms_of_profiler ();
       syms_of_pdumper ();
       syms_of_json ();
+      syms_of_emacs_os ();
 
       keys_of_keyboard ();
 
@@ -2662,6 +2668,7 @@ struct standard_args
 
 static const struct standard_args standard_args[] =
 {
+  { "-print-version", "--print-version", 155, 0 },
   { "-version", "--version", 150, 0 },
 #ifdef HAVE_PDUMPER
   { "-fingerprint", "--fingerprint", 140, 0 },

@@ -263,6 +263,8 @@ extern void w32_reset_stack_overflow_guard (void);
 #define select  sys_select
 #define pselect sys_select
 #define sleep   sys_sleep
+#include <string.h>
+extern char *sys_strerror (int);
 #define strerror sys_strerror
 #undef unlink
 #define unlink  sys_unlink

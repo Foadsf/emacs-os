@@ -1,0 +1,15 @@
+[package]
+name = "emacs-os-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-file monolithic portable executable launcher for Emacs OS"
+
+[dependencies]
+flate2 = "1"
+sha2 = "0.10"
+tar = "0.4"
+
+[build-dependencies]
+sha2 = "0.10"

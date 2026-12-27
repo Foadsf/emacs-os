@@ -397,3 +397,8 @@ exec/config.h.in
 exec/config-mips.m4
 exec/configure
 exec/*.s.s
+
+# Emacs OS build and monolith packaging outputs
+/build-win/
+/build-linux/
+/dist/

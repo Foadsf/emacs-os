@@ -807,6 +807,18 @@ It is the default value of the variable `top-level'."
 				       (system-name))))))))
 	(unless inhibit-startup-hooks
 	  (run-hooks 'emacs-startup-hook 'term-setup-hook))
+	(when (and (not noninteractive)
+		   (not (getenv "EMACS_OS_DISABLE"))
+		   (not (member "-Q" command-line-args))
+		   (not (member "--quick" command-line-args)))
+	  (let* ((startup-lib (locate-library "startup"))
+		 (eos-dir (and startup-lib
+			       (expand-file-name "emacs-os"
+						 (file-name-directory startup-lib)))))
+	    (when (and eos-dir (file-directory-p eos-dir))
+	      (add-to-list 'load-path eos-dir)))
+	  (when (require 'emacs-os-boot nil t)
+	    (emacs-os-start)))
 
 	;; Don't do this if we failed to create the initial frame,
 	;; for instance due to a dense colormap.

@@ -1,0 +1,805 @@
+mod apps;
+mod archive;
+mod assistant;
+mod calc;
+mod enclave;
+mod productivity;
+mod search;
+
+use chrono::Utc;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct DaemonState {
+    started_at: Instant,
+    enclave: enclave::EnclaveManager,
+    clipboard: productivity::ClipboardStore,
+    diagnostics: productivity::DiagnosticsLog,
+    apps: apps::AppSupervisor,
+    assistant: assistant::AssistantEngine,
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Serialize)]
+struct RpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<RpcError>,
+}
+
+#[derive(Serialize)]
+struct RpcError {
+    code: i32,
+    message: String,
+}
+
+fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("EMACS_OS_DATA") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let portable = dir.join("emacs-os-data");
+            if std::fs::create_dir_all(&portable).is_ok() {
+                return portable;
+            }
+        }
+    }
+    std::env::temp_dir().join("emacs-os-data")
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut data_dir: Option<PathBuf> = None;
+    let mut parent_pid: Option<u32> = None;
+    let mut selftest = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--print-version" | "--version" => {
+                println!("{}", VERSION);
+                return;
+            }
+            "--selftest" => {
+                selftest = true;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                i += 1;
+                data_dir = Some(PathBuf::from(&args[i]));
+            }
+            "--parent-pid" if i + 1 < args.len() => {
+                i += 1;
+                parent_pid = args[i].parse().ok();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let root = data_dir.unwrap_or_else(default_data_dir);
+    if selftest {
+        match run_selftest(&root) {
+            Ok(msg) => {
+                println!("{}", msg);
+                return;
+            }
+            Err(e) => {
+                eprintln!("SELFTEST FAILED: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let state = match init_state(root) {
+        Ok(s) => Arc::new(Mutex::new(s)),
+        Err(e) => {
+            eprintln!("Failed to initialize daemon: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let token = state.lock().unwrap().token.clone();
+
+    // Single-line JSON handshake on stdout for Emacs client.
+    println!(
+        "{}",
+        json!({
+            "port": port,
+            "token": token,
+            "version": VERSION,
+            "pid": std::process::id()
+        })
+    );
+    let _ = std::io::stdout().flush();
+
+    if let Some(ppid) = parent_pid {
+        std::thread::spawn(move || watchdog_loop(ppid));
+    }
+
+    for stream in listener.incoming().flatten() {
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || handle_connection(stream, st));
+    }
+}
+
+fn init_state(root: PathBuf) -> Result<DaemonState, String> {
+    let enclave = enclave::EnclaveManager::new(root.clone())?;
+    let apps = apps::AppSupervisor::new(&root)?;
+    let mut diagnostics = productivity::DiagnosticsLog::new();
+    diagnostics.record("info", "daemon", "Emacs OS daemon initialized");
+    Ok(DaemonState {
+        started_at: Instant::now(),
+        enclave,
+        clipboard: productivity::ClipboardStore::new(),
+        diagnostics,
+        apps,
+        assistant: assistant::AssistantEngine::new(),
+        token: generate_token(),
+    })
+}
+
+fn run_selftest(root: &PathBuf) -> Result<String, String> {
+    let mut st = init_state(root.clone())?;
+    let eval = calc::evaluate("12.5 A/dm2 to mA/cm2")?;
+    if (eval.value - 125.0).abs() > 1e-6 {
+        return Err("Calc self-test mismatch".into());
+    }
+    let files_dir = st.enclave.active_files_dir()?;
+    let db = st.enclave.active_meta_dir()?.join("search.db");
+    let idx = search::SearchIndex::open(&db)?;
+    let indexed = idx.rebuild(&files_dir)?;
+    let hits = idx.query("Emacs", 5)?;
+    let _ = st.clipboard.push("selftest-clip");
+    Ok(json!({
+        "ok": true,
+        "version": VERSION,
+        "indexed_files": indexed,
+        "search_hits": hits.len(),
+        "calc_check": eval.formatted
+    })
+    .to_string())
+}
+
+fn watchdog_loop(ppid: u32) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !is_pid_alive(ppid) {
+            std::process::exit(0);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+        || std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .unwrap_or(true)
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut content_len: usize = 0;
+    let mut host_ok = false;
+    let mut provided_token = String::new();
+
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            } else if kl == "host" {
+                host_ok = val.starts_with("127.0.0.1") || val.starts_with("localhost");
+            } else if kl == "x-emacsos-token" {
+                provided_token = val.to_string();
+            }
+        }
+    }
+
+    if !host_ok {
+        write_http(&mut stream, 403, &json!({"error": "Forbidden Host"}).to_string());
+        return;
+    }
+
+    let expected_token = state.lock().unwrap().token.clone();
+    if provided_token != expected_token {
+        write_http(&mut stream, 401, &json!({"error": "Unauthorized"}).to_string());
+        return;
+    }
+
+    if method != "POST" || path != "/rpc" {
+        write_http(&mut stream, 404, &json!({"error": "Not found"}).to_string());
+        return;
+    }
+
+    if content_len > 8 * 1024 * 1024 {
+        write_http(&mut stream, 413, &json!({"error": "Payload too large"}).to_string());
+        return;
+    }
+
+    let mut body = vec![0u8; content_len];
+    if reader.read_exact(&mut body).is_err() {
+        write_http(&mut stream, 400, &json!({"error": "Incomplete body"}).to_string());
+        return;
+    }
+
+    let req: RpcRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            write_http(&mut stream, 400, &json!({"error": format!("Invalid JSON: {}", e)}).to_string());
+            return;
+        }
+    };
+
+    let id = req.id.unwrap_or(Value::Null);
+    let resp = dispatch_rpc(&state, &req.method, &req.params, id);
+    let resp_json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+    write_http(&mut stream, 200, &resp_json);
+}
+
+fn write_http(stream: &mut TcpStream, status: u16, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, id: Value) -> RpcResponse {
+    let mut st = state.lock().unwrap();
+    let res: Result<Value, (i32, String)> = match method {
+        "system.health" => Ok(json!({
+            "ok": true,
+            "version": VERSION,
+            "pid": std::process::id(),
+            "uptime_seconds": st.started_at.elapsed().as_secs()
+        })),
+        "system.metrics" => {
+            let running = st.apps.list_running().iter().filter(|a| a.alive).count();
+            let ws_bytes = st
+                .enclave
+                .active_files_dir()
+                .map(|d| apps::dir_size_bytes(&d))
+                .unwrap_or(0);
+            Ok(json!(apps::WorkspaceMetrics {
+                daemon_pid: std::process::id(),
+                uptime_seconds: st.started_at.elapsed().as_secs(),
+                managed_processes: running,
+                workspace_bytes: ws_bytes,
+                platform: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+            }))
+        }
+        "system.policy.get" => Ok(json!(productivity::load_policy(&st.enclave.data_root))),
+        "system.diagnostics.list" => Ok(json!(st.diagnostics.list())),
+        "system.diagnostics.clear" => {
+            st.diagnostics.clear();
+            Ok(json!({"cleared": true}))
+        }
+        "system.update.check" => {
+            let repo = params["repo"].as_str().unwrap_or("Foadsf/emacs-os");
+            apps::check_github_update(repo, VERSION).map_err(|e| (-32030, e))
+        }
+
+        // Sessions & Multi-user Enclave
+        "session.status" => Ok(json!({
+            "active": st.enclave.active_session().ok(),
+            "sessions": st.enclave.sessions.values().collect::<Vec<_>>()
+        })),
+        "session.signin" => {
+            let account = params["account"].as_str().unwrap_or("");
+            let display = params["display_name"].as_str();
+            let remember = params["remember"].as_bool().unwrap_or(false);
+            st.enclave
+                .signin(account, display, remember)
+                .map(|s| json!(s))
+                .map_err(|e| (-32602, e))
+        }
+        "session.lock" => st.enclave.lock().map(|s| json!(s)).map_err(|e| (-32002, e)),
+        "session.unlock" => {
+            let account = params["account"].as_str().unwrap_or("");
+            st.enclave.unlock(account).map(|s| json!(s)).map_err(|e| (-32001, e))
+        }
+        "session.switch" => {
+            let slot = params["slot"].as_str().unwrap_or("");
+            st.enclave.switch_user(slot).map(|s| json!(s)).map_err(|e| (-32602, e))
+        }
+        "session.signout" => {
+            let slot = params["slot"].as_str();
+            st.clipboard.clear();
+            st.enclave.signout(slot).map(|w| json!({"wiped": w})).map_err(|e| (-32602, e))
+        }
+
+        // File Explorer & Safe Operations
+        "fs.list" => {
+            let rel = params["rel_dir"].as_str().unwrap_or("");
+            st.enclave.list_dir(rel).map(|r| json!(r)).map_err(map_lock_err)
+        }
+        "fs.quicklook" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave.quicklook(rel).map(|r| json!(r)).map_err(map_lock_err)
+        }
+        "fs.mkdir" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave.mkdir(rel).map(|r| json!({"created": r})).map_err(map_lock_err)
+        }
+        "fs.copy" => {
+            let src = params["src"].as_str().unwrap_or("");
+            let dst = params["dest_dir"].as_str().unwrap_or("");
+            st.enclave.copy_item(src, dst).map(|r| json!({"path": r})).map_err(map_lock_err)
+        }
+        "fs.move" => {
+            let src = params["src"].as_str().unwrap_or("");
+            let dst = params["dest_dir"].as_str().unwrap_or("");
+            st.enclave.move_item(src, dst).map(|r| json!({"path": r})).map_err(map_lock_err)
+        }
+        "fs.rename" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let new_name = params["new_name"].as_str().unwrap_or("");
+            st.enclave.rename_item(rel, new_name).map(|r| json!({"path": r})).map_err(map_lock_err)
+        }
+        "fs.bulk_rename" => {
+            let items: Vec<(String, String)> = params["items"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| Some((x["rel_path"].as_str()?.to_string(), x["new_name"].as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            st.enclave.bulk_rename(&items).map(|r| json!({"renamed": r})).map_err(map_lock_err)
+        }
+        "fs.delete_to_bin" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave.delete_to_bin(rel).map(|r| json!(r)).map_err(map_lock_err)
+        }
+        "fs.bin.list" => st.enclave.list_bin().map(|r| json!(r)).map_err(map_lock_err),
+        "fs.bin.restore" => {
+            let bid = params["id"].as_str().unwrap_or("");
+            st.enclave.restore_from_bin(bid).map(|r| json!({"restored": r})).map_err(map_lock_err)
+        }
+        "fs.bin.empty" => st.enclave.empty_bin().map(|n| json!({"removed": n})).map_err(map_lock_err),
+        "fs.undo" => st.enclave.undo_last().map(|r| json!(r)).map_err(map_lock_err),
+
+        // Safe ZIP Archives
+        "archive.list" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| archive::list_zip(&p))
+                .map(|e| json!(e))
+                .map_err(map_lock_err)
+        }
+        "archive.zip" => {
+            let srcs: Vec<String> = params["sources"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let dest = params["dest_zip"].as_str().unwrap_or("archive.zip");
+            let resolved_srcs: Result<Vec<PathBuf>, String> = srcs
+                .iter()
+                .map(|s| st.enclave.resolve_user_path(s))
+                .collect();
+            resolved_srcs
+                .and_then(|rs| {
+                    let dst_p = st.enclave.resolve_user_path(dest)?;
+                    archive::create_zip(&rs, &dst_p)
+                })
+                .map(|n| json!({"entries": n}))
+                .map_err(map_lock_err)
+        }
+        "archive.unzip" => {
+            let src = params["rel_path"].as_str().unwrap_or("");
+            let dest_dir = params["dest_dir"].as_str().unwrap_or("extracted");
+            st.enclave
+                .resolve_user_path(src)
+                .and_then(|sp| {
+                    let dp = st.enclave.resolve_user_path(dest_dir)?;
+                    archive::extract_zip(&sp, &dp)
+                })
+                .map(|n| json!({"extracted": n}))
+                .map_err(map_lock_err)
+        }
+
+        // SQLite FTS5 BM25 Search
+        "search.index_rebuild" => st
+            .enclave
+            .active_files_dir()
+            .and_then(|files| {
+                let db = st.enclave.active_meta_dir()?.join("search.db");
+                let idx = search::SearchIndex::open(&db)?;
+                idx.rebuild(&files)
+            })
+            .map(|n| json!({"indexed": n}))
+            .map_err(map_lock_err),
+        "search.query" => {
+            let q = params["query"].as_str().unwrap_or("");
+            let limit = params["limit"].as_u64().unwrap_or(25) as usize;
+            st.enclave
+                .active_files_dir()
+                .and_then(|files| {
+                    let db = st.enclave.active_meta_dir()?.join("search.db");
+                    let idx = search::SearchIndex::open(&db)?;
+                    if !db.exists() || idx.query(q, 1)?.is_empty() {
+                        let _ = idx.rebuild(&files);
+                    }
+                    idx.query(q, limit)
+                })
+                .map(|hits| json!(hits))
+                .map_err(map_lock_err)
+        }
+
+        // Recovery drafts
+        "recovery.save_draft" => {
+            let did = params["id"].as_str().unwrap_or("draft");
+            let title = params["title"].as_str().unwrap_or("Untitled");
+            let target = params["target_rel"].as_str().map(String::from);
+            let content = params["content"].as_str().unwrap_or("");
+            st.enclave
+                .save_recovery_draft(did, title, target, content)
+                .map(|d| json!(d))
+                .map_err(map_lock_err)
+        }
+        "recovery.list_drafts" => st.enclave.list_recovery_drafts().map(|d| json!(d)).map_err(map_lock_err),
+        "recovery.discard_draft" => {
+            let did = params["id"].as_str().unwrap_or("");
+            st.enclave.discard_recovery_draft(did).map(|b| json!({"discarded": b})).map_err(map_lock_err)
+        }
+
+        // Widgets & Weather
+        "widgets.get" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(productivity::load_widgets(&m)))
+            .map_err(map_lock_err),
+        "widgets.save" => {
+            let items: Vec<productivity::WidgetItem> =
+                serde_json::from_value(params["widgets"].clone()).unwrap_or_default();
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| productivity::save_widgets(&m, &items))
+                .map(|_| json!({"saved": true}))
+                .map_err(map_lock_err)
+        }
+        "widgets.weather" => {
+            let lat = params["lat"].as_f64().unwrap_or(52.37);
+            let lon = params["lon"].as_f64().unwrap_or(4.90);
+            let label = params["location"].as_str().unwrap_or("Amsterdam");
+            let pol = productivity::load_policy(&st.enclave.data_root);
+            productivity::fetch_weather(lat, lon, label, &pol)
+                .map(|w| json!(w))
+                .map_err(|e| (-32010, e))
+        }
+
+        // Kanban Tasks
+        "tasks.list" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(productivity::load_tasks(&m)))
+            .map_err(map_lock_err),
+        "tasks.create" => {
+            let title = params["title"].as_str().unwrap_or("New Task").to_string();
+            let bucket = params["bucket"].as_str().unwrap_or("Inbox").to_string();
+            let priority = params["priority"].as_str().unwrap_or("normal").to_string();
+            let description = params["description"].as_str().unwrap_or("").to_string();
+            let due_date = params["due_date"].as_str().map(String::from);
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let mut tasks = productivity::load_tasks(&m);
+                    let card = productivity::TaskCard {
+                        id: format!("task-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+                        bucket,
+                        title,
+                        description,
+                        priority,
+                        due_date,
+                        labels: vec![],
+                        checklist: vec![],
+                        created_at: Utc::now().to_rfc3339(),
+                    };
+                    tasks.push(card.clone());
+                    productivity::save_tasks(&m, &tasks)?;
+                    Ok(json!(card))
+                })
+                .map_err(map_lock_err)
+        }
+        "tasks.move" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            let bucket = params["bucket"].as_str().unwrap_or("In Progress");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let mut tasks = productivity::load_tasks(&m);
+                    let card = tasks
+                        .iter_mut()
+                        .find(|t| t.id == tid)
+                        .ok_or_else(|| format!("Task '{}' not found", tid))?;
+                    card.bucket = bucket.to_string();
+                    let updated = card.clone();
+                    productivity::save_tasks(&m, &tasks)?;
+                    Ok(json!(updated))
+                })
+                .map_err(map_lock_err)
+        }
+        "tasks.delete" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let mut tasks = productivity::load_tasks(&m);
+                    let before = tasks.len();
+                    tasks.retain(|t| t.id != tid);
+                    productivity::save_tasks(&m, &tasks)?;
+                    Ok(json!({"deleted": tasks.len() < before}))
+                })
+                .map_err(map_lock_err)
+        }
+
+        // Calculator & Engineering Unit Converter
+        "calc.eval" => {
+            let expr = params["expression"].as_str().unwrap_or("");
+            calc::evaluate(expr).map(|r| json!(r)).map_err(|e| (-32602, e))
+        }
+
+        // Clipboard History (in-memory, bounded to 25)
+        "clipboard.list" => Ok(json!(st.clipboard.list())),
+        "clipboard.push" => {
+            let text = params["text"].as_str().unwrap_or("");
+            Ok(json!(st.clipboard.push(text)))
+        }
+        "clipboard.pin" => {
+            let cid = params["id"].as_str().unwrap_or("");
+            Ok(json!({"toggled": st.clipboard.toggle_pin(cid)}))
+        }
+        "clipboard.delete" => {
+            let cid = params["id"].as_str().unwrap_or("");
+            Ok(json!({"deleted": st.clipboard.delete(cid)}))
+        }
+        "clipboard.clear" => {
+            st.clipboard.clear();
+            Ok(json!({"cleared": true}))
+        }
+
+        // Portable App Store & Added Web Apps
+        "apps.catalog" => Ok(json!(apps::AppSupervisor::default_catalog())),
+        "apps.webapps.list" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(apps::AppSupervisor::load_added_webapps(&m)))
+            .map_err(map_lock_err),
+        "apps.webapps.add" => {
+            let pol = productivity::load_policy(&st.enclave.data_root);
+            if !pol.allow_added_webapps {
+                Err((-32010, "Adding web apps is blocked by workspace policy".to_string()))
+            } else {
+                let name = params["name"].as_str().unwrap_or("Web App");
+                let url = params["url"].as_str().unwrap_or("");
+                st.enclave
+                    .active_meta_dir()
+                    .and_then(|m| apps::AppSupervisor::add_webapp(&m, name, url))
+                    .map(|a| json!(a))
+                    .map_err(map_lock_err)
+            }
+        }
+        "apps.running" => Ok(json!(st.apps.list_running())),
+        "apps.install" => {
+            let app_id = params["app_id"].as_str().unwrap_or("");
+            let url = params["url"].as_str().unwrap_or("");
+            let sha = params["sha256"].as_str().unwrap_or("");
+            let filename = params["filename"].as_str().unwrap_or("app.bin");
+            st.apps
+                .verify_and_install_file(app_id, url, sha, filename)
+                .map(|p| json!({"installed": p.to_string_lossy()}))
+                .map_err(|e| (-32031, e))
+        }
+        "apps.launch" => {
+            let app_id = params["app_id"].as_str().unwrap_or("");
+            let bin_rel = params["binary_rel"].as_str().unwrap_or("");
+            let args: Vec<String> = params["args"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            st.apps
+                .launch_installed(app_id, bin_rel, &args)
+                .map(|pid| json!({"pid": pid}))
+                .map_err(|e| (-32032, e))
+        }
+        "apps.stop" => {
+            let app_id = params["app_id"].as_str().unwrap_or("");
+            st.apps.stop_app(app_id).map(|b| json!({"stopped": b})).map_err(|e| (-32000, e))
+        }
+
+        // Natural-Language Assistant (Preview-before-Write)
+        "assistant.query" => {
+            let q = params["query"].as_str().unwrap_or("");
+            Ok(json!(st.assistant.handle_query(q)))
+        }
+        "assistant.confirm" => {
+            let cid = params["confirm_id"].as_str().unwrap_or("");
+            match st.assistant.take_confirmation(cid) {
+                Ok(act) => match act.kind.as_str() {
+                    "create_task" => {
+                        let title = act.payload["title"].as_str().unwrap_or("Task").to_string();
+                        let bucket = act.payload["bucket"].as_str().unwrap_or("Inbox").to_string();
+                        st.enclave
+                            .active_meta_dir()
+                            .and_then(|m| {
+                                let mut tasks = productivity::load_tasks(&m);
+                                let card = productivity::TaskCard {
+                                    id: format!("task-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+                                    bucket,
+                                    title,
+                                    description: String::new(),
+                                    priority: "normal".into(),
+                                    due_date: None,
+                                    labels: vec!["assistant".into()],
+                                    checklist: vec![],
+                                    created_at: Utc::now().to_rfc3339(),
+                                };
+                                tasks.push(card.clone());
+                                productivity::save_tasks(&m, &tasks)?;
+                                Ok(json!({"executed": true, "kind": "create_task", "task": card}))
+                            })
+                            .map_err(map_lock_err)
+                    }
+                    "draft_mail" => Ok(json!({
+                        "executed": true,
+                        "kind": "draft_mail",
+                        "subject": act.payload["subject"]
+                    })),
+                    _ => Ok(json!({"executed": true, "kind": act.kind})),
+                },
+                Err(e) => Err((-32602, e)),
+            }
+        }
+
+        _ => Err((-32601, format!("Method not found: {}", method))),
+    };
+
+    match res {
+        Ok(val) => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(val),
+            error: None,
+        },
+        Err((code, message)) => RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(RpcError { code, message }),
+        },
+    }
+}
+
+fn map_lock_err(e: String) -> (i32, String) {
+    if e == "SESSION_LOCKED" {
+        (-32002, e)
+    } else {
+        (-32020, e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_rpc_end_to_end_security_and_dispatch() {
+        let tmp = tempdir().unwrap();
+        let st = Arc::new(Mutex::new(init_state(tmp.path().to_path_buf()).unwrap()));
+
+        // Health
+        let h = dispatch_rpc(&st, "system.health", &json!({}), json!(1));
+        assert!(h.error.is_none());
+        assert_eq!(h.result.unwrap()["ok"], true);
+
+        // Create task -> list tasks
+        let c = dispatch_rpc(
+            &st,
+            "tasks.create",
+            &json!({"title": "Ship portable binary", "bucket": "In Progress", "priority": "high"}),
+            json!(2),
+        );
+        assert!(c.error.is_none());
+        let tid = c.result.unwrap()["id"].as_str().unwrap().to_string();
+
+        // Move task to Done
+        let mv = dispatch_rpc(&st, "tasks.move", &json!({"id": tid, "bucket": "Done"}), json!(3));
+        assert_eq!(mv.result.unwrap()["bucket"], "Done");
+
+        // Assistant write requires confirmation before creating task
+        let q = dispatch_rpc(&st, "assistant.query", &json!({"query": "add task Review PR"}), json!(4));
+        let cid = q.result.unwrap()["pending_confirmation"]["confirm_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cfm = dispatch_rpc(&st, "assistant.confirm", &json!({"confirm_id": cid}), json!(5));
+        assert_eq!(cfm.result.unwrap()["executed"], true);
+
+        // Lock blocks FS access
+        let _ = dispatch_rpc(&st, "session.lock", &json!({}), json!(6));
+        let blocked = dispatch_rpc(&st, "fs.list", &json!({"rel_dir": ""}), json!(7));
+        assert_eq!(blocked.error.unwrap().code, -32002);
+    }
+}

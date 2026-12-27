@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Package a compiled GNU Emacs + emacs-os-daemon into a single-file monolithic portable executable."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def collect_windows_dlls(emacs_bin: pathlib.Path, out_bin_dir: pathlib.Path, ucrt_bin: pathlib.Path | None) -> int:
+    """Copy direct and Emacs dynamic-library runtime DLLs plus transitive deps into out_bin_dir."""
+    if not ucrt_bin or not ucrt_bin.is_dir():
+        return 0
+    ldd = ucrt_bin.parent / "usr" / "bin" / "ldd.exe"
+    if not ldd.exists():
+        ldd = pathlib.Path(r"C:\msys64\usr\bin\ldd.exe")
+    if not ldd.exists():
+        return 0
+    env = os.environ.copy()
+    env["PATH"] = f"{ucrt_bin};{env.get('PATH', '')}"
+
+    # Seed with emacs.exe plus optional dynamic DLLs Emacs loads via dynamic-library-alist.
+    optional_globs = [
+        "libsqlite3-*.dll", "libgnutls-*.dll", "libxml2-*.dll", "zlib1.dll",
+        "libpng16-*.dll", "libjpeg-*.dll", "libtiff-*.dll", "libwebp-*.dll",
+        "libwebpdemux-*.dll", "libwebpmux-*.dll", "libharfbuzz-*.dll", "liblcms2-*.dll",
+    ]
+    queue: list[pathlib.Path] = [emacs_bin]
+    seen: set[str] = set()
+    copied = 0
+
+    for pat in optional_globs:
+        for dll in sorted(ucrt_bin.glob(pat)):
+            if dll.is_file() and dll.name.lower() not in seen:
+                seen.add(dll.name.lower())
+                dst = out_bin_dir / dll.name
+                shutil.copy2(dll, dst)
+                queue.append(dst)
+                copied += 1
+
+    while queue:
+        target = queue.pop(0)
+        try:
+            out = subprocess.check_output([str(ldd), str(target)], text=True, env=env, errors="ignore")
+        except Exception:
+            continue
+        for line in out.splitlines():
+            if "=>" not in line:
+                continue
+            rhs = line.split("=>", 1)[1].strip().split(" (")[0].strip()
+            low = rhs.lower()
+            if not (low.startswith("/ucrt64/") or low.startswith("/clangarm64/") or low.startswith("/mingw64/")):
+                continue
+            win_path = ucrt_bin.parent / rhs.lstrip("/").replace("/", "\\")
+            if not win_path.exists():
+                win_path = ucrt_bin / pathlib.Path(rhs).name
+            if win_path.is_file() and win_path.name.lower() not in seen:
+                seen.add(win_path.name.lower())
+                dst = out_bin_dir / win_path.name
+                shutil.copy2(win_path, dst)
+                queue.append(dst)
+                copied += 1
+    return copied
+
+
+def stage_runtime(
+    prefix: pathlib.Path,
+    daemon_bin: pathlib.Path,
+    stage: pathlib.Path,
+    ucrt_bin: pathlib.Path | None,
+    source_root: pathlib.Path | None = None,
+) -> None:
+    bin_dir = stage / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    ext = ".exe" if platform.system() == "Windows" else ""
+
+    # Copy emacs binary
+    emacs_src = prefix / "bin" / f"emacs{ext}"
+    if not emacs_src.exists():
+        emacs_src = prefix / "src" / f"emacs{ext}"
+    if not emacs_src.exists():
+        raise FileNotFoundError(f"Compiled emacs binary not found under {prefix}")
+    emacs_dst = bin_dir / f"emacs{ext}"
+    shutil.copy2(emacs_src, emacs_dst)
+    strip_bin = (ucrt_bin / "strip.exe") if (ucrt_bin and (ucrt_bin / "strip.exe").exists()) else shutil.which("strip")
+    if strip_bin:
+        subprocess.call([str(strip_bin), "--strip-debug", str(emacs_dst)])
+
+    # Copy emacs.pdmp
+    pdmp_candidates = list(prefix.rglob("emacs.pdmp"))
+    if pdmp_candidates:
+        shutil.copy2(pdmp_candidates[0], bin_dir / "emacs.pdmp")
+
+    # Copy emacs-os-daemon
+    shutil.copy2(daemon_bin, bin_dir / f"emacs-os-daemon{ext}")
+
+    # Copy lisp/ and etc/
+    share_emacs = prefix / "share" / "emacs"
+    lisp_candidates: list[pathlib.Path] = [share_emacs / "lisp"]
+    if share_emacs.is_dir():
+        lisp_candidates.extend(sorted(share_emacs.glob("*/lisp")))
+    if source_root:
+        lisp_candidates.append(source_root / "lisp")
+    lisp_candidates.append(prefix / "lisp")
+    lisp_src = next((p for p in lisp_candidates if p.is_dir() and (p / "emacs-os").is_dir()), None)
+    if not lisp_src:
+        lisp_src = next((p for p in lisp_candidates if p.is_dir()), None)
+    if not lisp_src:
+        raise FileNotFoundError(f"lisp/ directory not found under {prefix}")
+    shutil.copytree(
+        lisp_src,
+        stage / "share" / "emacs" / "lisp",
+        ignore=shutil.ignore_patterns("*.el~", "#*#", ".#*", "*.elc"),
+    )
+    # Ensure subdirs.el exists so EMACSLOADPATH discovers all lisp subdirectories portably.
+    subdirs_dst = stage / "share" / "emacs" / "lisp" / "subdirs.el"
+    if not subdirs_dst.exists():
+        subdirs_dst.write_text(
+            ";; Automatically generated for portable Emacs OS bundle\n"
+            "(if (fboundp 'normal-top-level-add-subdirs-to-load-path)\n"
+            "    (normal-top-level-add-subdirs-to-load-path))\n",
+            encoding="utf-8",
+        )
+
+    etc_candidates: list[pathlib.Path] = [share_emacs / "etc"]
+    if share_emacs.is_dir():
+        etc_candidates.extend(sorted(share_emacs.glob("*/etc")))
+    if source_root:
+        etc_candidates.append(source_root / "etc")
+    etc_candidates.append(prefix / "etc")
+    etc_src = next((p for p in etc_candidates if p.is_dir() and (p / "DOC").exists()), None)
+    if not etc_src:
+        etc_src = next((p for p in etc_candidates if p.is_dir()), None)
+    if etc_src:
+        shutil.copytree(etc_src, stage / "share" / "emacs" / "etc")
+    # Overlay generated etc/ artifacts (DOC, charsets/) from out-of-tree build dir if present
+    if (prefix / "etc").is_dir() and (prefix / "etc").resolve() != (etc_src.resolve() if etc_src else None):
+        shutil.copytree(prefix / "etc", stage / "share" / "emacs" / "etc", dirs_exist_ok=True)
+    doc_dst = stage / "share" / "emacs" / "etc" / "DOC"
+    if not doc_dst.exists() and (prefix / "etc" / "DOC").exists():
+        doc_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(prefix / "etc" / "DOC", doc_dst)
+
+    # Copy Windows runtime DLLs if present
+    if platform.system() == "Windows":
+        n = collect_windows_dlls(emacs_dst, bin_dir, ucrt_bin)
+        print(f"Bundled {n} runtime DLLs from {ucrt_bin}")
+    elif platform.system() == "Darwin":
+        n = collect_macos_dylibs(emacs_dst, stage / "lib")
+        print(f"Bundled {n} non-system macOS dylibs")
+
+
+def collect_macos_dylibs(emacs_bin: pathlib.Path, out_lib_dir: pathlib.Path) -> int:
+    """Bundle non-system Homebrew/MacPorts dylibs and rewrite load paths via install_name_tool."""
+    if not shutil.which("otool") or not shutil.which("install_name_tool"):
+        return 0
+    out_lib_dir.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    queue: list[pathlib.Path] = [emacs_bin]
+    copied = 0
+
+    while queue:
+        cur = queue.pop(0)
+        try:
+            out = subprocess.check_output(["otool", "-L", str(cur)], text=True, errors="ignore")
+        except Exception:
+            continue
+        for line in out.splitlines()[1:]:
+            dep = line.strip().split(" (")[0].strip()
+            if not dep or dep.startswith("/usr/lib/") or dep.startswith("/System/Library/") or dep.startswith("@"):
+                continue
+            dep_path = pathlib.Path(dep)
+            if not dep_path.is_file():
+                continue
+            dst = out_lib_dir / dep_path.name
+            if dep_path.name not in seen:
+                seen.add(dep_path.name)
+                shutil.copy2(dep_path, dst)
+                dst.chmod(0o755)
+                subprocess.call(["install_name_tool", "-id", f"@loader_path/{dep_path.name}", str(dst)])
+                queue.append(dst)
+                copied += 1
+            rel_ref = f"@executable_path/../lib/{dep_path.name}" if cur == emacs_bin else f"@loader_path/{dep_path.name}"
+            subprocess.call(["install_name_tool", "-change", dep, rel_ref, str(cur)])
+    return copied
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prefix", required=True, type=pathlib.Path, help="Installed Emacs prefix or build root")
+    ap.add_argument("--daemon", required=True, type=pathlib.Path, help="Compiled emacs-os-daemon binary")
+    ap.add_argument("--output", required=True, type=pathlib.Path, help="Output single-file executable path")
+    ap.add_argument("--cargo-manifest", default=pathlib.Path("emacs-os/Cargo.toml"), type=pathlib.Path)
+    ap.add_argument("--ucrt-bin", default=None, type=pathlib.Path)
+    ap.add_argument("--source-root", default=None, type=pathlib.Path)
+    args = ap.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="emacs-os-pkg-") as td:
+        tmp = pathlib.Path(td)
+        stage = tmp / "runtime"
+        stage_runtime(args.prefix, args.daemon, stage, args.ucrt_bin, args.source_root)
+
+        bundle_tgz = tmp / "emacs-os-bundle.tar.gz"
+        print(f"Creating compressed bundle: {bundle_tgz}")
+        with tarfile.open(bundle_tgz, "w:gz", compresslevel=6) as tf:
+            for item in sorted(stage.rglob("*")):
+                arcname = item.relative_to(stage).as_posix()
+                tf.add(item, arcname=arcname, recursive=False)
+
+        size_mb = bundle_tgz.stat().st_size / (1024 * 1024)
+        print(f"Bundle created: {size_mb:.2f} MiB (sha256={sha256_file(bundle_tgz)})")
+
+        env = os.environ.copy()
+        env["EMACS_OS_BUNDLE_TAR_GZ"] = str(bundle_tgz)
+        cmd = [
+            "cargo",
+            "build",
+            "--release",
+            "--manifest-path",
+            str(args.cargo_manifest),
+            "--bin",
+            "emacs-os-launcher",
+        ]
+        print("Building monolithic launcher:", " ".join(cmd))
+        subprocess.check_call(cmd, env=env)
+
+        ext = ".exe" if platform.system() == "Windows" else ""
+        built = args.cargo_manifest.parent / "target" / "release" / f"emacs-os-launcher{ext}"
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, args.output)
+        if platform.system() != "Windows":
+            args.output.chmod(0o755)
+        digest = sha256_file(args.output)
+        out_mb = args.output.stat().st_size / (1024 * 1024)
+        print(f"Monolith ready: {args.output} ({out_mb:.2f} MiB) SHA256={digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

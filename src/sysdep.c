@@ -2978,10 +2978,12 @@ close_output_streams (void)
      since the file descriptor sanitizer also applies to regular TTY
      builds under Android.  */
 
-#ifdef __ANDROID__
+#if defined __ANDROID__ || defined _UCRT
+  if (buferr)
+    fflush (buferr);
   fflush (stderr);
   fflush (stdout);
-#else /* !__ANDROID__ */
+#else /* !__ANDROID__ && !_UCRT */
   if (close_stream (stdout) != 0)
     {
       emacs_perror ("Write error to standard output");
