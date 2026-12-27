@@ -90,7 +90,23 @@ fn main() {
         }
     }
 
-    cmd.args(&passthrough);
+    // Auto-boot the Emacs OS shell reliably on normal interactive launches so host
+    // ~/.emacs.d configs never hijack or break the portable desktop experience.
+    let is_meta_or_raw = passthrough.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--batch" | "-batch" | "--version" | "-version" | "--help" | "-h" | "-Q" | "--quick" | "-q" | "--no-emacs-os"
+        )
+    });
+    let filtered: Vec<String> = passthrough
+        .into_iter()
+        .filter(|a| a != "--no-emacs-os")
+        .collect();
+    if !is_meta_or_raw {
+        cmd.args(["-Q", "-l", "emacs-os-boot", "-f", "emacs-os-start"]);
+    }
+
+    cmd.args(&filtered);
     match cmd.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(0)),
         Err(e) => {

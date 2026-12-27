@@ -422,7 +422,7 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
         (emacs-os-mail-open "Inbox")))))
 
 (defun emacs-os-calendar-open ()
-  "Open Calendar with ISO week numbers."
+  "Open Calendar with ISO week numbers cleanly in the main workspace (no stuck bottom split)."
   (interactive)
   (setq calendar-week-start-day 1
         calendar-intermonth-text
@@ -431,7 +431,10 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
                   (car (calendar-iso-from-absolute
                         (calendar-absolute-from-gregorian (list month day year)))))
           'font-lock-face 'emacs-os-accent-face))
-  (calendar))
+  (let ((display-buffer-alist
+         '(("\\*Calendar\\*" (display-buffer-same-window)))))
+    (calendar))
+  (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh)))
 
 (defun emacs-os-terminal-open ()
   "Open an interactive terminal shell inside Emacs OS."

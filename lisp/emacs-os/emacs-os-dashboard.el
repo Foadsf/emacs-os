@@ -167,8 +167,7 @@
                                     (format-time-string "%V"))
                             'face 'emacs-os-muted-face))
 
-        (let* ((win-px (if (display-graphic-p) (max 740 (window-body-width nil t)) 760))
-               (grid-px (min 920 (- win-px 48)))
+        (let* ((grid-px (emacs-os-ui-grid-px))
                (card-w (/ (- grid-px 18) 2)))
           (insert "  ")
           (emacs-os-ui-insert-spotlight-svg grid-px #'emacs-os-palette-open)
@@ -250,9 +249,11 @@
 (defun emacs-os-dashboard-open ()
   "Switch to the Emacs OS Home Dashboard."
   (interactive)
-  (add-hook 'window-size-change-functions #'emacs-os--dashboard-on-resize)
+  (emacs-os-ui-register-responsive "*Emacs OS Home*" #'emacs-os-dashboard-render)
   (let ((buf (emacs-os-dashboard-render)))
-    (switch-to-buffer buf)))
+    (switch-to-buffer buf)
+    (when (fboundp 'emacs-os-sidebar-refresh)
+      (emacs-os-sidebar-refresh))))
 
 (defun emacs-os-dashboard-refresh ()
   "Refresh all live widgets on the Home Dashboard."

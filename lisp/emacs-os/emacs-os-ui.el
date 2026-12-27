@@ -93,12 +93,66 @@
           (propertize " " 'display img))
       (propertize fb 'face `(:foreground ,col :weight semi-bold)))))
 
+(defvar emacs-os-ui--resize-timer nil
+  "Debounce timer for responsive GUI reflow on frame resize/maximize.")
+
+(defvar emacs-os-ui--responsive-registry nil
+  "Alist of `(buffer-name . render-fn)' views that auto-reflow on resize.")
+
+(defun emacs-os-ui-safe-invoke (fn)
+  "Invoke FN safely from any GUI button, cleanly cancelling any stale minibuffer first.
+Prevents `Command attempted to use minibuffer while in minibuffer' lockups."
+  (if (> (minibuffer-depth) 0)
+      (progn
+        (run-at-time 0 nil (lambda ()
+                             (if (commandp fn)
+                                 (call-interactively fn)
+                               (funcall fn))))
+        (abort-recursive-edit))
+    (if (commandp fn)
+        (call-interactively fn)
+      (funcall fn))))
+
+(defun emacs-os-ui-grid-px (&optional win)
+  "Compute responsive content grid pixel width for WIN (adapts from 1280px to 4K)."
+  (if (display-graphic-p)
+      (let* ((w (or win
+                    (cl-find-if (lambda (x) (not (window-parameter x 'window-side))) (window-list))
+                    (selected-window)))
+             (win-px (max 680 (window-body-width w t))))
+        (max 640 (min 1680 (- win-px 52))))
+    760))
+
+(defun emacs-os-ui-register-responsive (buf-name render-fn)
+  "Register BUF-NAME to auto-reflow via RENDER-FN when the frame is resized or maximized."
+  (setf (alist-get buf-name emacs-os-ui--responsive-registry nil nil #'equal) render-fn)
+  (add-hook 'window-size-change-functions #'emacs-os-ui--schedule-resize))
+
+(defun emacs-os-ui--schedule-resize (_frame)
+  "Debounced responsive re-render for visible Emacs OS views on resize/maximize."
+  (when emacs-os-ui--resize-timer
+    (cancel-timer emacs-os-ui--resize-timer))
+  (setq emacs-os-ui--resize-timer
+        (run-with-idle-timer
+         0.12 nil
+         (lambda ()
+           (setq emacs-os-ui--resize-timer nil)
+           (dolist (pair emacs-os-ui--responsive-registry)
+             (when-let* ((buf (get-buffer (car pair)))
+                         (win (get-buffer-window buf t)))
+               (let ((cur-w (window-body-width win t)))
+                 (with-current-buffer buf
+                   (unless (equal cur-w (bound-and-true-p emacs-os-ui--last-px-width))
+                     (setq-local emacs-os-ui--last-px-width cur-w)
+                     (with-selected-window win
+                       (ignore-errors (funcall (cdr pair)))))))))))))
+
 (defun emacs-os-ui-insert-svg-button (svg-str action &optional help-echo)
-  "Insert clickable SVG image SVG-STR invoking ACTION on mouse click or RET."
+  "Insert clickable SVG image SVG-STR invoking ACTION cleanly on mouse click or RET."
   (let* ((img (create-image svg-str 'svg t :ascent 'center))
          (map (make-sparse-keymap)))
-    (define-key map [mouse-1] (lambda () (interactive) (funcall action)))
-    (define-key map (kbd "RET") (lambda () (interactive) (funcall action)))
+    (define-key map [mouse-1] (lambda () (interactive) (emacs-os-ui-safe-invoke action)))
+    (define-key map (kbd "RET") (lambda () (interactive) (emacs-os-ui-safe-invoke action)))
     (insert (propertize " "
                         'display img
                         'keymap map
@@ -206,7 +260,10 @@
                         (_ fg)))
                  (fw (if (memq kind '(accent amber success)) "600" "400"))
                  (fs (if (eq kind 'hero) 20 12.5))
-                 (clean (if (> (length txt) 52) (concat (substring txt 0 49) "...") txt)))
+                 (clean (let ((maxc (max 42 (/ (- w 44) 7))))
+                          (if (> (length txt) maxc)
+                              (concat (substring txt 0 (- maxc 3)) "...")
+                            txt))))
             (push (format "<text x='18' y='%d' font-family='Segoe UI, Inter, Helvetica, sans-serif' font-size='%s' font-weight='%s' fill='%s'>%s</text>"
                           y fs fw col (emacs-os-ui-xml-escape clean))
                   parts)

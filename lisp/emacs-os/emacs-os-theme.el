@@ -280,6 +280,7 @@
         inhibit-startup-message t
         inhibit-startup-echo-area-message (user-login-name)
         initial-scratch-message nil
+        enable-recursive-minibuffers t
         ring-bell-function #'ignore
         use-short-answers t
         scroll-conservatively 101

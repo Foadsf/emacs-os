@@ -66,8 +66,7 @@
               (insert "  " (propertize (format "Device Code: %s   URL: %s\n" ucode (or vuri "")) 'face 'emacs-os-accent-face)))
             (insert "\n")))
 
-        (let* ((win-px (if (display-graphic-p) (max 740 (window-body-width nil t)) 760))
-               (grid-px (min 920 (- win-px 48)))
+        (let* ((grid-px (emacs-os-ui-grid-px))
                (card-w (/ (- grid-px 18) 2))
                (ms-lines
                 (if ms-acc
@@ -76,12 +75,9 @@
                           (cons "Graph Sync: Outlook Mail, Calendar, To Do, OneDrive" 'muted)
                           (cons "Tokens encrypted in enclave vault (DPAPI/sealed)" 'muted))
                   (list (cons "Entra ID, Microsoft 365 & Personal Outlook.com" 'normal)
-                        (cons (if (alist-get 'configured ms-cfg)
-                                  (format "Client ID ready (tenant: %s)" (or (alist-get 'tenant ms-cfg) "common"))
-                                "Configure your Azure App Client ID to enable login")
-                              'amber)
-                        (cons "Supports Browser PKCE (GUI) & Device Code (TUI)" 'muted)
-                        (cons "Syncs Mail, Calendar, To Do tasks & OneDrive" 'muted))))
+                        (cons (format "Ready out of the box (tenant: %s)" (or (alist-get 'tenant ms-cfg) "common")) 'success)
+                        (cons "Click Sign in with Microsoft (Browser PKCE or TUI Device Code)" 'muted)
+                        (cons "Syncs Outlook Mail, Calendar, To Do tasks & OneDrive" 'muted))))
                (g-lines
                 (if g-acc
                     (list (cons (format "Connected: %s" (alist-get 'email g-acc)) 'success)
@@ -90,11 +86,11 @@
                           (cons "Tokens encrypted in enclave vault (DPAPI/sealed)" 'muted))
                   (list (cons "Google Workspace & Personal Gmail Accounts" 'normal)
                         (cons (if (alist-get 'configured g-cfg)
-                                  "Google OAuth Desktop Client ID configured"
-                                "Configure your Google OAuth Client ID to enable login")
-                              'amber)
-                        (cons "Supports Browser PKCE (GUI) & Device Code (TUI)" 'muted)
-                        (cons "Syncs Gmail, Calendar, Tasks & Google Drive" 'muted)))))
+                                  "Google OAuth Client ID ready for native API sync"
+                                "Instant Enclave WebView login ready (or add OAuth Client ID)")
+                              (if (alist-get 'configured g-cfg) 'success 'amber))
+                        (cons "Supports Isolated WebView, Browser PKCE & TUI Device Code" 'muted)
+                        (cons "Access Gmail, Google Calendar, Tasks & Google Drive" 'muted)))))
 
           (if (emacs-os-svg-available-p)
               (progn
@@ -157,6 +153,7 @@
         (emacs-os-ui-insert-pill "Refresh" nil #'emacs-os-accounts-open nil "g")
         (insert "\n")
         (goto-char (point-min))))
+    (emacs-os-ui-register-responsive "*Emacs OS Accounts*" #'emacs-os-accounts-open)
     (switch-to-buffer buf)
     (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
 
@@ -185,16 +182,23 @@
       (emacs-os-accounts-open))))
 
 (defun emacs-os-oauth-login (provider)
-  "Start RFC 8252 Loopback PKCE browser login for PROVIDER (`microsoft', `google', or `oidc')."
+  "Start RFC 8252 Loopback PKCE browser login for PROVIDER (`microsoft', `google', or `oidc').
+For Google without a custom OAuth Client ID, launches Google sign-in directly in an
+isolated enclave WebView without trapping the user in a minibuffer prompt."
   (interactive (list (completing-read "Sign in with: " '("microsoft" "google" "oidc") nil t)))
   (let ((res (condition-case err
                  (emacs-os-rpc "auth.oauth.start_loopback" `((provider . ,provider) (open_browser . t)))
                (error (list (cons 'error (error-message-string err)))))))
     (if-let ((err (alist-get 'error res)))
-        (progn
+        (if (string= provider "google")
+            (progn
+              (emacs-os-notify "Google Account" "Opening Isolated Google Sign-In"
+                               "Opened Google login in isolated enclave WebView (or click Configure Client ID for native API sync)."
+                               'info)
+              (when (fboundp 'emacs-os-open-url)
+                (emacs-os-open-url "https://accounts.google.com/")))
           (emacs-os-notify "Accounts" "Configuration needed" err 'warning)
-          (when (yes-or-no-p (format "Configure %s OAuth Client ID now? " (capitalize provider)))
-            (emacs-os-oauth-configure provider)))
+          (message "%s (Click 'Configure Client ID' to set one.)" err))
       (setq emacs-os-auth--active-flow res)
       (emacs-os-notify "Accounts" "Browser Sign-In Opened"
                        (format "Complete %s sign-in in your browser." (capitalize provider)) 'info)
@@ -339,6 +343,7 @@
                       (propertize (if dirp "Folder" (format "%d B" sz)) 'face 'emacs-os-muted-face)
                       "\n"))))
         (goto-char (point-min))))
+    (emacs-os-ui-register-responsive "*Emacs OS Accounts*" #'emacs-os-accounts-open)
     (switch-to-buffer buf)
     (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
 

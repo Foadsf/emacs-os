@@ -36,13 +36,23 @@ pub struct ProviderConfig {
     pub scope: String,
 }
 
+/// Official Microsoft first-party public multi-tenant client ID (Microsoft Graph Command Line Tools).
+/// Supports RFC 8252 `http://localhost:<port>/callback` PKCE and RFC 8628 Device Code Flow out of the box
+/// with zero client secret and zero Azure App Registration required.
+pub const DEFAULT_MS_PUBLIC_CLIENT_ID: &str = "14d82eec-204b-4c2f-b7e8-296a70dab67e";
+
 impl ProviderConfig {
     pub fn microsoft_default(client_id: &str, tenant: &str) -> Self {
         let t = if tenant.trim().is_empty() { "common" } else { tenant.trim() };
+        let cid = if client_id.trim().is_empty() {
+            DEFAULT_MS_PUBLIC_CLIENT_ID
+        } else {
+            client_id.trim()
+        };
         Self {
             provider: "microsoft".into(),
             label: "Microsoft (Entra ID / M365 / Outlook)".into(),
-            client_id: client_id.trim().to_string(),
+            client_id: cid.to_string(),
             client_secret: String::new(),
             tenant: t.to_string(),
             auth_endpoint: format!("https://login.microsoftonline.com/{}/oauth2/v2.0/authorize", t),
@@ -155,11 +165,13 @@ impl OAuthManager {
 
         if !stored.iter().any(|c| c.provider == "microsoft") {
             stored.insert(0, ProviderConfig::microsoft_default(&ms_env, &ms_ten));
-        } else if !ms_env.is_empty() {
-            if let Some(c) = stored.iter_mut().find(|c| c.provider == "microsoft") {
-                if c.client_id.is_empty() {
-                    c.client_id = ms_env;
-                }
+        } else if let Some(c) = stored.iter_mut().find(|c| c.provider == "microsoft") {
+            if c.client_id.trim().is_empty() {
+                c.client_id = if ms_env.is_empty() {
+                    DEFAULT_MS_PUBLIC_CLIENT_ID.to_string()
+                } else {
+                    ms_env
+                };
             }
         }
         if !stored.iter().any(|c| c.provider == "google") {
@@ -220,7 +232,8 @@ impl OAuthManager {
 
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Callback bind failed: {}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
+        // Use `localhost` for Microsoft Entra ID / Google compatibility (resolves to 127.0.0.1).
+        let redirect_uri = format!("http://localhost:{}/callback", port);
 
         let mut verifier_bytes = [0u8; 32];
         let mut state_bytes = [0u8; 16];
@@ -923,13 +936,38 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     Ok(slice)
 }
 
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
 fn launch_system_browser(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // Native Win32 ShellExecuteW avoids cmd.exe `&` query-string truncation and console flash.
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", res));
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -1095,7 +1133,11 @@ mod tests {
         let state_param = st.auth_url.split("state=").nth(1).unwrap().split('&').next().unwrap();
 
         // Simulate browser redirect hitting the daemon's loopback callback listener
-        let cb_url = format!("{}?code=authcode999&state={}", st.redirect_uri, state_param);
+        let cb_url = format!(
+            "{}?code=authcode999&state={}",
+            st.redirect_uri.replace("localhost", "127.0.0.1"),
+            state_param
+        );
         let cb_res = ureq::get(&cb_url).call().unwrap();
         assert_eq!(cb_res.status(), 200);
 
