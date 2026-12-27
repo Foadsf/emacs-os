@@ -7,11 +7,14 @@
 
 (require 'cl-lib)
 (require 'emacs-os-theme)
+(require 'emacs-os-ui)
 (require 'emacs-os-graphics)
 (require 'emacs-os-client)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
+(require 'emacs-os-sidebar)
 (require 'emacs-os-files)
+(require 'emacs-os-media)
 (require 'emacs-os-apps)
 (require 'emacs-os-palette)
 (require 'emacs-os-assistant)
@@ -27,7 +30,7 @@
   t)
 
 (defun display-startup-echo-area-message ()
-  "Keep the startup echo area clean in Emacs OS."
+  "Keep the startup echo area completely clean in Emacs OS."
   (message ""))
 
 (defun emacs-os-start ()
@@ -44,7 +47,10 @@
     (setq emacs-os-recovery-timer
           (run-with-idle-timer 10 t #'emacs-os-recovery-autosave))
     (emacs-os-dashboard-open)
-    (redisplay t)))
+    (when (display-graphic-p)
+      (emacs-os-sidebar-open))
+    (redisplay t)
+    (message "")))
 
 (provide 'emacs-os-boot)
 ;;; emacs-os-boot.el ends here

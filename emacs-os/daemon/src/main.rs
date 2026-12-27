@@ -3,10 +3,17 @@ mod archive;
 mod assistant;
 mod calc;
 mod enclave;
+mod mail;
+mod metadata;
+mod music;
+mod office;
+mod pdf;
+mod pictures;
 mod productivity;
 mod protocols;
 mod pty;
 mod search;
+mod tags;
 mod webview;
 
 use chrono::Utc;
@@ -31,6 +38,9 @@ struct DaemonState {
     protocols: protocols::ProtocolHub,
     webview: webview::WebViewManager,
     terminals: pty::TerminalManager,
+    pictures: pictures::PictureStudio,
+    pdfs: pdf::PdfStudio,
+    music: music::MusicPlayer,
     token: String,
 }
 
@@ -175,6 +185,9 @@ fn init_state(root: PathBuf) -> Result<DaemonState, String> {
         protocols: protocols::ProtocolHub::new(),
         webview: webview::WebViewManager::new(),
         terminals: pty::TerminalManager::new(),
+        pictures: pictures::PictureStudio::new(),
+        pdfs: pdf::PdfStudio::new(),
+        music: music::MusicPlayer::new(),
         token: generate_token(),
     })
 }
@@ -394,23 +407,159 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 .map(|c| json!(c))
                 .map_err(|e| (-32602, e))
         }
-        "mail.list" => st
-            .enclave
-            .active_meta_dir()
-            .map(|m| json!(protocols::load_mail(&m)))
-            .map_err(map_lock_err),
+        "mail.list" => {
+            let folder = params["folder"].as_str();
+            let query = params["query"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .map(|m| json!(mail::search_messages(&m, folder, query)))
+                .map_err(map_lock_err)
+        }
+        "mail.search" => {
+            let folder = params["folder"].as_str();
+            let query = params["query"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .map(|m| json!(mail::search_messages(&m, folder, query)))
+                .map_err(map_lock_err)
+        }
         "mail.draft.create" => {
             let to: Vec<String> = params["to"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                 .unwrap_or_default();
+            let cc: Vec<String> = params["cc"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
             let subject = params["subject"].as_str().unwrap_or("(No subject)");
             let body = params["body"].as_str().unwrap_or("");
+            let mut atts = Vec::new();
+            if let Some(arr) = params["attach_files"].as_array() {
+                for v in arr {
+                    if let Some(rel) = v.as_str() {
+                        if let Ok(abs) = st.enclave.resolve_user_path(rel) {
+                            if let Ok(raw) = std::fs::read(&abs) {
+                                let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
+                                atts.push(mail::MailAttachment {
+                                    name,
+                                    size_bytes: raw.len() as u64,
+                                    content_type: "application/octet-stream".into(),
+                                    enclave_rel: Some(rel.to_string()),
+                                    data_b64: Some(mail::b64_encode(&raw)),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             st.enclave
                 .active_meta_dir()
-                .and_then(|m| protocols::create_mail_draft(&m, to, subject, body))
+                .and_then(|m| mail::create_draft(&m, to, cc, subject, body, atts))
                 .map(|d| json!(d))
                 .map_err(map_lock_err)
+        }
+        "mail.set_flags" => {
+            let mid = params["id"].as_str().unwrap_or("");
+            let unread = params["unread"].as_bool();
+            let starred = params["starred"].as_bool();
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| mail::set_flags(&m, mid, unread, starred))
+                .map(|d| json!(d))
+                .map_err(map_lock_err)
+        }
+        "mail.move" => {
+            let mid = params["id"].as_str().unwrap_or("");
+            let folder = params["folder"].as_str().unwrap_or("Archive");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| mail::move_message(&m, mid, folder))
+                .map(|d| json!(d))
+                .map_err(map_lock_err)
+        }
+        "mail.delete" => {
+            let mid = params["id"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| mail::delete_message(&m, mid))
+                .map(|b| json!({"deleted": b}))
+                .map_err(map_lock_err)
+        }
+        "mail.save_attachment" => {
+            let mid = params["id"].as_str().unwrap_or("");
+            let att = params["attachment"].as_str().unwrap_or("");
+            let dest_rel = params["dest_rel"].as_str().unwrap_or(att);
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let dst = st.enclave.resolve_user_path(dest_rel)?;
+                    let bytes = mail::save_attachment_to_path(&m, mid, att, &dst)?;
+                    Ok(json!({"saved": dest_rel, "bytes": bytes}))
+                })
+                .map_err(map_lock_err)
+        }
+        "mail.accounts.list" => st
+            .enclave
+            .active_meta_dir()
+            .map(|m| json!(mail::load_accounts(&m)))
+            .map_err(map_lock_err),
+        "mail.accounts.save" => {
+            let acc: Result<mail::MailAccount, _> = serde_json::from_value(params["account"].clone());
+            match acc {
+                Ok(a) => st
+                    .enclave
+                    .active_meta_dir()
+                    .and_then(|m| mail::save_account(&m, a))
+                    .map(|l| json!(l))
+                    .map_err(map_lock_err),
+                Err(e) => Err((-32602, format!("Invalid account: {}", e))),
+            }
+        }
+        "mail.sync_imap" => {
+            let acc_id = params["account_id"].as_str().unwrap_or("");
+            let password = params["password"].as_str().unwrap_or("");
+            let limit = params["limit"].as_u64().unwrap_or(20) as usize;
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let accs = mail::load_accounts(&m);
+                    let acc = accs
+                        .into_iter()
+                        .find(|a| a.id == acc_id || a.email == acc_id)
+                        .ok_or_else(|| "Account not found".to_string())?;
+                    let imported = mail::sync_imap_inbox(&m, &acc, password, limit)?;
+                    Ok(json!({"imported": imported}))
+                })
+                .map_err(map_lock_err)
+        }
+        "mail.send_smtp" => {
+            let acc_id = params["account_id"].as_str().unwrap_or("");
+            let password = params["password"].as_str().unwrap_or("");
+            let msg_id = params["id"].as_str().unwrap_or("");
+            let confirmed = params["confirmed"].as_bool().unwrap_or(false);
+            if !confirmed {
+                Err((-32010, "Explicit user confirmation required to send email".into()))
+            } else {
+                st.enclave
+                    .active_meta_dir()
+                    .and_then(|m| {
+                        let accs = mail::load_accounts(&m);
+                        let acc = accs
+                            .into_iter()
+                            .find(|a| a.id == acc_id || a.email == acc_id)
+                            .ok_or_else(|| "Account not found".to_string())?;
+                        let msgs = mail::load_messages(&m);
+                        let msg = msgs
+                            .into_iter()
+                            .find(|x| x.id == msg_id)
+                            .ok_or_else(|| "Draft message not found".to_string())?;
+                        mail::send_smtp_tls(&acc, password, &msg)?;
+                        let _ = mail::move_message(&m, msg_id, "Sent");
+                        Ok(json!({"sent": true, "id": msg_id}))
+                    })
+                    .map_err(map_lock_err)
+            }
         }
         "calendar.list" => st
             .enclave
@@ -549,12 +698,346 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         "fs.move" => {
             let src = params["src"].as_str().unwrap_or("");
             let dst = params["dest_dir"].as_str().unwrap_or("");
-            st.enclave.move_item(src, dst).map(|r| json!({"path": r})).map_err(map_lock_err)
+            st.enclave
+                .move_item(src, dst)
+                .map(|r| {
+                    if let Ok(m) = st.enclave.active_meta_dir() {
+                        if let Ok(ts) = tags::TagStore::open(&m.join("tags.db")) {
+                            let _ = ts.rename_path(src, &r);
+                        }
+                    }
+                    json!({"path": r})
+                })
+                .map_err(map_lock_err)
         }
         "fs.rename" => {
             let rel = params["rel_path"].as_str().unwrap_or("");
             let new_name = params["new_name"].as_str().unwrap_or("");
-            st.enclave.rename_item(rel, new_name).map(|r| json!({"path": r})).map_err(map_lock_err)
+            st.enclave
+                .rename_item(rel, new_name)
+                .map(|r| {
+                    if let Ok(m) = st.enclave.active_meta_dir() {
+                        if let Ok(ts) = tags::TagStore::open(&m.join("tags.db")) {
+                            let _ = ts.rename_path(rel, &r);
+                        }
+                    }
+                    json!({"path": r})
+                })
+                .map_err(map_lock_err)
+        }
+        "fs.find" => {
+            let q = params["query"].as_str().unwrap_or("");
+            let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+            st.enclave
+                .active_files_dir()
+                .and_then(|files| search::find_files(&files, q, limit))
+                .map(|hits| json!(hits))
+                .map_err(map_lock_err)
+        }
+
+        // TMSU-style File Tagging & Labeling
+        "tags.add" => {
+            let files: Vec<String> = params["files"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let raw_tags: Vec<String> = params["tags"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| tags::TagStore::open(&m.join("tags.db"))?.add_tags(&files, &raw_tags))
+                .map(|n| json!({"added": n}))
+                .map_err(map_lock_err)
+        }
+        "tags.remove" => {
+            let files: Vec<String> = params["files"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let raw_tags: Vec<String> = params["tags"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| tags::TagStore::open(&m.join("tags.db"))?.remove_tags(&files, &raw_tags))
+                .map(|n| json!({"removed": n}))
+                .map_err(map_lock_err)
+        }
+        "tags.get" => {
+            let files: Vec<String> = params["files"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| tags::TagStore::open(&m.join("tags.db"))?.get_batch_state(&files))
+                .map(|s| json!(s))
+                .map_err(map_lock_err)
+        }
+        "tags.list" => st
+            .enclave
+            .active_meta_dir()
+            .and_then(|m| tags::TagStore::open(&m.join("tags.db"))?.list_all_tags())
+            .map(|l| json!(l))
+            .map_err(map_lock_err),
+        "tags.query" => {
+            let q = params["query"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| tags::TagStore::open(&m.join("tags.db"))?.query(q, None))
+                .map(|hits| json!(hits))
+                .map_err(map_lock_err)
+        }
+
+        // File Metadata Viewer, Editor, Stripper & Undo
+        "metadata.inspect" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| metadata::inspect_metadata(&p, rel))
+                .map(|r| json!(r))
+                .map_err(map_lock_err)
+        }
+        "metadata.set" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let key = params["key"].as_str().unwrap_or("");
+            let val = params["value"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| {
+                    metadata::set_metadata_field(&p, key, val)?;
+                    metadata::inspect_metadata(&p, rel)
+                })
+                .map(|r| json!(r))
+                .map_err(map_lock_err)
+        }
+        "metadata.strip" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| metadata::strip_metadata(&p))
+                .map(|n| json!({"stripped": n}))
+                .map_err(map_lock_err)
+        }
+        "metadata.undo" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| metadata::undo_metadata(&p))
+                .map(|b| json!({"restored": b}))
+                .map_err(map_lock_err)
+        }
+
+        // Picture Viewer & Editor
+        "pictures.inspect" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let cols = params["tui_cols"].as_u64().unwrap_or(56) as u32;
+            match (
+                st.enclave.resolve_user_path(rel),
+                st.enclave.active_files_dir(),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(abs), Ok(root), Ok(meta)) => st
+                    .pictures
+                    .inspect(&abs, rel, &root, &meta.join("pic-cache"), cols)
+                    .map(|r| json!(r))
+                    .map_err(map_lock_err),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(map_lock_err(e)),
+            }
+        }
+        "pictures.edit" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let op = params["op"].as_str().unwrap_or("");
+            let mut args = params.clone();
+            if let Some(dest_rel) = params["dest_rel"].as_str() {
+                if let Ok(dabs) = st.enclave.resolve_user_path(dest_rel) {
+                    args["dest_abs"] = json!(dabs.to_string_lossy());
+                }
+            }
+            match (
+                st.enclave.resolve_user_path(rel),
+                st.enclave.active_files_dir(),
+                st.enclave.active_meta_dir(),
+            ) {
+                (Ok(abs), Ok(root), Ok(meta)) => st
+                    .pictures
+                    .edit(&abs, rel, op, &args, &root, &meta.join("pic-cache"))
+                    .map(|r| json!(r))
+                    .map_err(map_lock_err),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(map_lock_err(e)),
+            }
+        }
+
+        // PDF Viewer & Page Editor
+        "pdf.inspect" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            match st.enclave.resolve_user_path(rel) {
+                Ok(abs) => st.pdfs.inspect(&abs, rel).map(|r| json!(r)).map_err(map_lock_err),
+                Err(e) => Err(map_lock_err(e)),
+            }
+        }
+        "pdf.page" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let page = params["page"].as_u64().unwrap_or(1) as usize;
+            let dark = params["dark_paper"].as_bool().unwrap_or(false);
+            let zoom = params["zoom"].as_f64().unwrap_or(1.0);
+            match (st.enclave.resolve_user_path(rel), st.enclave.active_meta_dir()) {
+                (Ok(abs), Ok(meta)) => st
+                    .pdfs
+                    .render_page(&abs, rel, page, dark, zoom, &meta.join("pdf-cache"))
+                    .map(|r| json!(r))
+                    .map_err(map_lock_err),
+                (Err(e), _) | (_, Err(e)) => Err(map_lock_err(e)),
+            }
+        }
+        "pdf.search" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let q = params["query"].as_str().unwrap_or("");
+            match st.enclave.resolve_user_path(rel) {
+                Ok(abs) => st.pdfs.search(&abs, rel, q).map(|r| json!(r)).map_err(map_lock_err),
+                Err(e) => Err(map_lock_err(e)),
+            }
+        }
+        "pdf.edit" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let op = params["op"].as_str().unwrap_or("");
+            let mut args = params.clone();
+            if let Some(drel) = params["dest_rel"].as_str() {
+                if let Ok(dabs) = st.enclave.resolve_user_path(drel) {
+                    args["dest_abs"] = json!(dabs.to_string_lossy());
+                }
+            }
+            if let Some(orel) = params["other_rel"].as_str() {
+                if let Ok(oabs) = st.enclave.resolve_user_path(orel) {
+                    args["other_abs"] = json!(oabs.to_string_lossy());
+                }
+            }
+            match st.enclave.resolve_user_path(rel) {
+                Ok(abs) => st.pdfs.edit(&abs, rel, op, &args).map(|r| json!(r)).map_err(map_lock_err),
+                Err(e) => Err(map_lock_err(e)),
+            }
+        }
+        "pdf.merge" => {
+            let srcs: Vec<String> = params["sources"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let dest = params["dest_rel"].as_str().unwrap_or("merged.pdf");
+            let resolved: Result<Vec<PathBuf>, String> =
+                srcs.iter().map(|s| st.enclave.resolve_user_path(s)).collect();
+            resolved
+                .and_then(|rs| {
+                    let dst = st.enclave.resolve_user_path(dest)?;
+                    let pages = pdf::merge_files_to_pdf(&rs, &dst)?;
+                    Ok(json!({"dest_rel": dest, "pages": pages}))
+                })
+                .map_err(map_lock_err)
+        }
+
+        // Office Documents (Excel/ODS + Word/PowerPoint)
+        "office.excel.inspect" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let sheet = params["sheet"].as_str();
+            let start_row = params["start_row"].as_u64().unwrap_or(0) as usize;
+            let start_col = params["start_col"].as_u64().unwrap_or(0) as usize;
+            let max_rows = params["max_rows"].as_u64().unwrap_or(40) as usize;
+            let max_cols = params["max_cols"].as_u64().unwrap_or(14) as usize;
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| office::excel_inspect(&p, sheet, start_row, start_col, max_rows, max_cols))
+                .map(|r| json!(r))
+                .map_err(map_lock_err)
+        }
+        "office.excel.search" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let q = params["query"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| office::excel_search(&p, q))
+                .map(|r| json!(r))
+                .map_err(map_lock_err)
+        }
+        "office.doc.inspect" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| office::doc_inspect(&p))
+                .map(|r| json!(r))
+                .map_err(map_lock_err)
+        }
+        "office.doc.export_pdf" => {
+            let rel = params["rel_path"].as_str().unwrap_or("");
+            let dest = params["dest_rel"].as_str().unwrap_or("exported.pdf");
+            st.enclave
+                .resolve_user_path(rel)
+                .and_then(|p| {
+                    let doc = office::doc_inspect(&p)?;
+                    let dst = st.enclave.resolve_user_path(dest)?;
+                    let pages_text: Vec<Vec<String>> = doc
+                        .pages
+                        .iter()
+                        .map(|pg| {
+                            let mut ls = Vec::new();
+                            if pg.lines.first().map(String::as_str) != Some(pg.heading.as_str()) {
+                                ls.push(pg.heading.clone());
+                            }
+                            ls.extend(pg.lines.clone());
+                            ls
+                        })
+                        .collect();
+                    let n = pdf::create_text_pdf(&doc.title, &pages_text, &dst)?;
+                    Ok(json!({"dest_rel": dest, "pages": n}))
+                })
+                .map_err(map_lock_err)
+        }
+
+        // Gapless Background Music Player
+        "music.status" => Ok(json!(st.music.status())),
+        "music.play" => {
+            if let Some(files) = params["files"].as_array() {
+                let mut list = Vec::new();
+                for v in files {
+                    if let Some(r) = v.as_str() {
+                        if let Ok(abs) = st.enclave.resolve_user_path(r) {
+                            list.push((r.to_string(), abs));
+                        }
+                    }
+                }
+                let idx = params["index"].as_u64().unwrap_or(0) as usize;
+                st.music.play_paths(list, idx).map(|s| json!(s)).map_err(|e| (-32050, e))
+            } else {
+                let rel = params["rel_path"].as_str().unwrap_or("");
+                match (st.enclave.resolve_user_path(rel), st.enclave.active_files_dir()) {
+                    (Ok(abs), Ok(root)) => {
+                        let (list, idx) = music::collect_folder_audio(&abs, &root);
+                        st.music.play_paths(list, idx).map(|s| json!(s)).map_err(|e| (-32050, e))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(map_lock_err(e)),
+                }
+            }
+        }
+        "music.toggle" => Ok(json!(st.music.toggle_pause())),
+        "music.stop" => Ok(json!(st.music.stop())),
+        "music.next" => st.music.next_track().map(|s| json!(s)).map_err(|e| (-32050, e)),
+        "music.prev" => st.music.prev_track().map(|s| json!(s)).map_err(|e| (-32050, e)),
+        "music.select" => {
+            let idx = params["index"].as_u64().unwrap_or(0) as usize;
+            st.music.select_track(idx).map(|s| json!(s)).map_err(|e| (-32050, e))
+        }
+        "music.seek" => {
+            let delta = params["delta_sec"].as_f64().unwrap_or(10.0);
+            Ok(json!(st.music.seek_relative(delta)))
+        }
+        "music.volume" => {
+            let vol = params["volume"].as_u64().unwrap_or(80) as u8;
+            Ok(json!(st.music.set_volume(vol)))
+        }
+        "music.order" => {
+            let ord = params["order"].as_str();
+            Ok(json!(st.music.cycle_order(ord)))
         }
         "fs.bulk_rename" => {
             let items: Vec<(String, String)> = params["items"]

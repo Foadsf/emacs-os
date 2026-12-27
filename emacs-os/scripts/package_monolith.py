@@ -176,8 +176,9 @@ def stage_runtime(
         stage / "share" / "emacs" / "lisp",
         ignore=shutil.ignore_patterns("*.el~", "#*#", ".#*"),
     )
-    if not (stage / "share" / "emacs" / "lisp" / "emacs-os" / "emacs-os-boot.el").is_file():
-        raise FileNotFoundError("lisp/emacs-os/emacs-os-boot.el missing from staged monolith")
+    eos_dir = stage / "share" / "emacs" / "lisp" / "emacs-os"
+    if not any((eos_dir / cand).is_file() for cand in ("emacs-os-boot.el", "emacs-os-boot.el.gz", "emacs-os-boot.elc")):
+        raise FileNotFoundError("lisp/emacs-os/emacs-os-boot.el(.gz/.elc) missing from staged monolith")
     # Ensure subdirs.el exists so EMACSLOADPATH discovers all lisp subdirectories portably.
     subdirs_dst = stage / "share" / "emacs" / "lisp" / "subdirs.el"
     if not subdirs_dst.exists():

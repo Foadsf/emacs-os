@@ -49,7 +49,7 @@ def main() -> int:
             "(emacs-os-start) "
             "(let ((h (emacs-os-rpc \"system.health\"))) "
             f"(write-region (format \"PORTABLE_OK ver=%s pdmp=%S gnutls=%S sqlite=%S daemon=%S buf=%s keys=%S\\n\" "
-            "(emacs-os-version) (not (null (member \"--dump-file\" command-line-args))) "
+            "(emacs-os-version) (not (null (and (fboundp 'pdumper-stats) (pdumper-stats)))) "
             "(gnutls-available-p) (sqlite-available-p) (alist-get 'ok h) (buffer-name) emacs-os-keymap-profile) "
             f"nil \"{out_file.as_posix()}\")) "
             "(emacs-os-daemon-stop)) "

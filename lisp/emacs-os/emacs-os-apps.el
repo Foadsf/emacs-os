@@ -8,6 +8,7 @@
 (require 'calendar)
 (require 'eww)
 (require 'emacs-os-theme)
+(require 'emacs-os-ui)
 (require 'emacs-os-client)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
@@ -241,29 +242,182 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
 ;; 5. Mail, Calendar, Terminal, Clipboard, TaskMan, Store, Diagnostics, Settings
 ;; ---------------------------------------------------------------------------
 
-(defun emacs-os-mail-open (&optional draft-subject)
-  "Open Mail Hub / Draft Composer (never auto-sends)."
+(defvar emacs-os-mail--folder "Inbox" "Active mailbox folder.")
+(defvar emacs-os-mail--query "" "Active mail search filter.")
+(defvar emacs-os-mail--selected-id nil "Currently viewed message ID.")
+
+(defun emacs-os-mail-open (&optional folder-or-subject)
+  "Open the full DNR-parity Email Client (IMAP/SMTP TLS, attachments, search, safe drafts)."
   (interactive)
-  (let ((buf (get-buffer-create "*Emacs OS Mail*")))
+  (when (member folder-or-subject '("Inbox" "Starred" "Drafts" "Sent" "Archive" "Trash" "All"))
+    (setq emacs-os-mail--folder folder-or-subject))
+  (let* ((msgs (emacs-os-rpc-safe "mail.list"
+                                  `((folder . ,emacs-os-mail--folder)
+                                    (query . ,emacs-os-mail--query))))
+         (sel (or (cl-find-if (lambda (m) (equal (alist-get 'id m) emacs-os-mail--selected-id)) msgs)
+                  (car msgs)))
+         (buf (get-buffer-create "*Emacs OS Mail*")))
+    (setq emacs-os-mail--selected-id (and sel (alist-get 'id sel)))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (special-mode)
+        (setq-local cursor-type nil)
+        (emacs-os-ui-setup-buffer)
+        (setq-local header-line-format nil)
         (erase-buffer)
-        (insert (propertize "\n  Mail & Messaging Hub\n\n  " 'face 'emacs-os-title-face))
-        (insert-text-button " Compose Draft " 'face 'emacs-os-button-face
-                            'action (lambda (_)
-                                      (compose-mail nil (or draft-subject ""))))
-        (insert "  ")
-        (insert-text-button " Open Webmail " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-open-url "https://outlook.live.com/mail/")))
+        (insert "\n  "
+                (emacs-os-svg-icon-string 'mail (emacs-os-color 'amber) 20 "✉")
+                "  "
+                (propertize "Mail" 'face 'emacs-os-title-face)
+                "   "
+                (propertize (format "%s  ·  %d message%s%s"
+                                    emacs-os-mail--folder
+                                    (length msgs)
+                                    (if (= (length msgs) 1) "" "s")
+                                    (if (string-empty-p emacs-os-mail--query) ""
+                                      (format "  ·  Filter: %s" emacs-os-mail--query)))
+                            'face 'emacs-os-muted-face)
+                "\n\n  ")
+        ;; Folder pills
+        (dolist (fld '("Inbox" "Starred" "Drafts" "Sent" "Archive" "Trash"))
+          (let ((f fld))
+            (emacs-os-ui-insert-pill f nil (lambda () (setq emacs-os-mail--folder f) (emacs-os-mail-open))
+                                     (equal f emacs-os-mail--folder))
+            (insert " ")))
+        (insert "\n\n  ")
+        ;; Primary actions
+        (emacs-os-ui-insert-pill "Compose" 'mail #'emacs-os-mail-compose-interactive t "n")
+        (insert " ")
+        (emacs-os-ui-insert-pill "Search" 'search #'emacs-os-mail-search-interactive nil "/")
+        (insert " ")
+        (emacs-os-ui-insert-pill "IMAP/SMTP Account" 'settings #'emacs-os-mail-account-setup)
+        (insert " ")
+        (emacs-os-ui-insert-pill "Sync IMAP" nil #'emacs-os-mail-sync-interactive)
         (insert "\n\n")
-        (insert (propertize "  Supports standard IMAP/SMTP/JMAP, OAuth2 webmail, and safe local drafts.\n"
-                            'face 'emacs-os-muted-face))
-        (when draft-subject
-          (insert (propertize (format "\n  Staged draft ready: %s\n" draft-subject)
-                              'face 'emacs-os-success-face)))
+
+        ;; Message list
+        (insert "  " (propertize "Messages\n" 'face 'emacs-os-subtitle-face))
+        (if (null msgs)
+            (insert "  " (propertize "(No messages in this folder)\n\n" 'face 'emacs-os-muted-face))
+          (dolist (m msgs)
+            (let* ((mid (alist-get 'id m))
+                   (is-sel (equal mid emacs-os-mail--selected-id))
+                   (unread (alist-get 'unread m))
+                   (starred (alist-get 'starred m))
+                   (atts (alist-get 'attachments m))
+                   (from (truncate-string-to-width (or (alist-get 'from m) "") 26 nil nil "…"))
+                   (subj (truncate-string-to-width (or (alist-get 'subject m) "(No subject)") 42 nil nil "…"))
+                   (dt (truncate-string-to-width (or (alist-get 'received_at m) "") 10)))
+              (insert "  ")
+              (insert-text-button
+               (concat (if unread (propertize "● " 'face 'emacs-os-accent-face) "  ")
+                       (if starred (propertize "★ " 'face 'emacs-os-amber-face) "  ")
+                       from
+                       (propertize " " 'display '(space :align-to 34))
+                       subj
+                       (propertize " " 'display '(space :align-to 74))
+                       (if (> (length atts) 0)
+                           (emacs-os-svg-icon-string 'paperclip (if is-sel (emacs-os-color 'amber-fg) (emacs-os-color 'muted)) 13 "@")
+                         " ")
+                       "  "
+                       dt
+                       " ")
+               'face (cond (is-sel 'emacs-os-active-row-face)
+                           (unread '(:weight semi-bold))
+                           (t 'emacs-os-muted-face))
+               'follow-link t
+               'action (lambda (_)
+                         (setq emacs-os-mail--selected-id mid)
+                         (emacs-os-rpc-safe "mail.set_flags" `((id . ,mid) (unread . :false)))
+                         (emacs-os-mail-open)))
+              (insert "\n"))))
+        (insert "\n")
+
+        ;; Selected message reader panel
+        (when sel
+          (let ((mid (alist-get 'id sel))
+                (from (alist-get 'from sel))
+                (to (string-join (append (alist-get 'to sel) nil) ", "))
+                (subj (alist-get 'subject sel))
+                (body (alist-get 'body sel))
+                (atts (alist-get 'attachments sel))
+                (starred (alist-get 'starred sel)))
+            (insert "  " (propertize (make-string 86 ?─) 'face 'emacs-os-card-border-face) "\n\n")
+            (insert "  " (propertize (or subj "(No subject)") 'face '(:weight semi-bold :height 1.25)) "\n")
+            (insert "  " (propertize (format "From: %s\n" from) 'face 'emacs-os-muted-face))
+            (insert "  " (propertize (format "To:   %s\n" to) 'face 'emacs-os-muted-face))
+            (when (> (length atts) 0)
+              (insert "\n  ")
+              (dolist (att (append atts nil))
+                (let ((aname (alist-get 'name att))
+                      (asz (or (alist-get 'size_bytes att) 0)))
+                  (emacs-os-ui-insert-pill
+                   (format "%s (%d B)" aname asz) 'paperclip
+                   (lambda ()
+                     (let ((dst (read-string "Save attachment to workspace path: " aname)))
+                       (emacs-os-rpc "mail.save_attachment" `((id . ,mid) (attachment . ,aname) (dest_rel . ,dst)))
+                       (emacs-os-notify "Mail" "Attachment saved" dst 'success))))
+                  (insert " ")))
+              (insert "\n"))
+            (insert "\n  " (replace-regexp-in-string "\n" "\n  " (or body "")) "\n\n")
+            ;; Message actions (DNR keycap bar)
+            (emacs-os-ui-insert-keycap-bar
+             `(("F4" "Reply" ,(lambda () (emacs-os-mail-compose-interactive (list from) (concat "Re: " subj) (format "\n\n> %s" (replace-regexp-in-string "\n" "\n> " (or body ""))))))
+               ("F2" "Forward" ,(lambda () (emacs-os-mail-compose-interactive nil (concat "Fwd: " subj) (format "\n\n--- Forwarded ---\n%s" (or body "")))))
+               ("s" ,(if starred "Unstar" "Star") ,(lambda () (emacs-os-rpc "mail.set_flags" `((id . ,mid) (starred . ,(if starred :false t)))) (emacs-os-mail-open)))
+               ("F6" "Archive" ,(lambda () (emacs-os-rpc "mail.move" `((id . ,mid) (folder . "Archive"))) (emacs-os-mail-open)))
+               ("F8" "Trash" ,(lambda () (emacs-os-rpc "mail.delete" `((id . ,mid))) (setq emacs-os-mail--selected-id nil) (emacs-os-mail-open)))))))
         (goto-char (point-min))))
-    (switch-to-buffer buf)))
+    (switch-to-buffer buf)
+    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+
+(defun emacs-os-mail-compose-interactive (&optional init-to init-subj init-body)
+  "Stage a new mail draft (with optional attachments; never auto-sent)."
+  (interactive)
+  (let* ((to-raw (read-string "To (comma-separated): " (if init-to (string-join init-to ", ") "")))
+         (subj (read-string "Subject: " (or init-subj "")))
+         (body (read-string "Body: " (or init-body "")))
+         (att-raw (read-string "Attach workspace file(s) (comma-separated, optional): "))
+         (to-vec (vconcat (mapcar #'string-trim (split-string to-raw "," t))))
+         (att-vec (vconcat (mapcar #'string-trim (split-string att-raw "," t)))))
+    (emacs-os-rpc "mail.draft.create"
+                  `((to . ,to-vec) (subject . ,subj) (body . ,body) (attach_files . ,att-vec)))
+    (emacs-os-notify "Mail" "Draft saved" subj 'success)
+    (setq emacs-os-mail--folder "Drafts")
+    (emacs-os-mail-open)))
+
+(defun emacs-os-mail-search-interactive ()
+  "Search messages using DNR/IMAP grammar (`from:`, `subject:`, `is:unread`, `is:starred`, `has:attachment`, `date:7d`)."
+  (interactive)
+  (setq emacs-os-mail--query (read-string "Mail search (empty clears): " emacs-os-mail--query))
+  (setq emacs-os-mail--folder "All")
+  (emacs-os-mail-open))
+
+(defun emacs-os-mail-account-setup ()
+  "Configure a real TLS IMAP/SMTP account (passwords are never saved in plaintext)."
+  (interactive)
+  (let* ((email (read-string "Email address: "))
+         (imap (read-string "IMAP host (TLS 993): " "imap.example.org"))
+         (smtp (read-string "SMTP host (TLS 465): " "smtp.example.org"))
+         (user (read-string "Username: " email)))
+    (emacs-os-rpc "mail.accounts.save"
+                  `((account . ((id . ,email) (label . ,email) (email . ,email)
+                                (imap_host . ,imap) (imap_port . 993)
+                                (smtp_host . ,smtp) (smtp_port . 465)
+                                (username . ,user) (keyring_key . ,(concat "emacs-os:" email))))))
+    (emacs-os-notify "Mail" "Account configured" email 'success)))
+
+(defun emacs-os-mail-sync-interactive ()
+  "Sync configured IMAP account over TLS (prompts securely for password)."
+  (interactive)
+  (let ((accs (emacs-os-rpc-safe "mail.accounts.list")))
+    (if (null accs)
+        (progn (message "No IMAP account configured yet.") (emacs-os-mail-account-setup))
+      (let* ((email (completing-read "Sync account: " (mapcar (lambda (a) (alist-get 'email a)) accs) nil t))
+             (pw (read-passwd (format "IMAP password for %s: " email)))
+             (res (emacs-os-rpc "mail.sync_imap" `((account_id . ,email) (password . ,pw) (limit . 25)))))
+        (emacs-os-notify "Mail" "IMAP Synced" (format "Imported %s message(s)." (alist-get 'imported res)) 'success)
+        (emacs-os-mail-open "Inbox")))))
 
 (defun emacs-os-calendar-open ()
   "Open Calendar with ISO week numbers."
@@ -376,7 +530,7 @@ WebView app window; falls back seamlessly to built-in `eww' in TUI mode."
         (erase-buffer)
         (insert (propertize "\n  Portable App Store (SHA-256 Verified FLOSS Catalog)\n\n" 'face 'emacs-os-title-face))
         (dolist (a catalog)
-          (insert (propertize (format "  ▸ %s (%s)  —  %s\n"
+          (insert (propertize (format "  ▸ %s (%s)  -  %s\n"
                                       (alist-get 'name a) (alist-get 'version a) (alist-get 'category a))
                               'face 'emacs-os-card-header-face))
           (insert (propertize (format "    %s | License: %s | %s\n\n"

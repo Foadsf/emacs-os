@@ -65,13 +65,16 @@
      (:eval (if (and (buffer-modified-p) (not buffer-read-only))
                 (propertize "  ●" 'face 'emacs-os-warning-face)
               ""))
+     (:eval (or (and (fboundp 'emacs-os-music-modeline-segment)
+                     (emacs-os-music-modeline-segment))
+                ""))
      "    "
      (:eval (propertize (if (eq (and (boundp 'emacs-os-keymap-profile) emacs-os-keymap-profile) 'cua)
                             "Win/Mac"
                           (format "%s" (or (and (boundp 'emacs-os-keymap-profile) emacs-os-keymap-profile) 'cua)))
                         'face 'emacs-os-muted-face))
      "   "
-     (:eval (propertize "Ctrl+K Search  ·  F1 Shortcuts" 'face 'emacs-os-muted-face)))))
+     (:eval (propertize "Ctrl+K Search  ·  Ctrl+B Sidebar  ·  F1 Shortcuts" 'face 'emacs-os-muted-face)))))
 
 (defun emacs-os-switch-workspace (n)
   "Switch to virtual desktop N (1..8), creating it if needed."

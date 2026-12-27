@@ -13,10 +13,10 @@
 (ert-deftest emacs-os-test-c-primitives ()
   "Verify surgical C-core primitives are compiled into this GNU Emacs binary."
   (should (fboundp 'emacs-os-version))
-  (should (string= (emacs-os-version) "0.2.5"))
+  (should (string= (emacs-os-version) "0.3.0"))
   (should (fboundp 'emacs-os-runtime-info))
   (let ((info (emacs-os-runtime-info)))
-    (should (equal (alist-get 'version info) "0.2.5"))))
+    (should (equal (alist-get 'version info) "0.3.0"))))
 
 (ert-deftest emacs-os-test-themes-and-night-light ()
   "Verify all 4 themes and Night Light toggle cleanly without errors."
@@ -29,7 +29,7 @@
     (emacs-os-toggle-night-light)))
 
 (ert-deftest emacs-os-test-win10-macos-keybindings ()
-  "Verify Windows 10 and macOS muscle-memory bindings in default CUA profile and Emacs restore."
+  "Verify Windows 10, macOS, and DNR ergonomic bindings in default CUA profile."
   (emacs-os-apply-keymap-profile 'cua)
   (should (eq emacs-os-keymap-profile 'cua))
   (should delete-selection-mode)
@@ -48,6 +48,10 @@
   (should (eq (global-key-binding (kbd "s-w")) #'emacs-os-close-current))
   (should (eq (global-key-binding (kbd "C-k")) #'emacs-os-palette-open))
   (should (eq (global-key-binding (kbd "s-k")) #'emacs-os-palette-open))
+  (should (eq (global-key-binding (kbd "C-b")) #'emacs-os-sidebar-toggle))
+  (should (eq (global-key-binding (kbd "s-b")) #'emacs-os-sidebar-toggle))
+  (should (eq (global-key-binding (kbd "C-/")) #'emacs-os-editor-toggle-comment))
+  (should (eq (global-key-binding (kbd "C-l")) #'emacs-os-editor-goto-line-col))
   (should (eq (global-key-binding (kbd "C-,")) #'emacs-os-settings-open))
   (should (eq (global-key-binding (kbd "s-,")) #'emacs-os-settings-open))
   (emacs-os-apply-keymap-profile 'emacs)
@@ -67,7 +71,7 @@
   (should (null emacs-os-notifications)))
 
 (ert-deftest emacs-os-test-live-daemon-rpc ()
-  "Verify live loopback authenticated JSON-RPC round-trip against emacs-os-daemon."
+  "Verify live loopback authenticated JSON-RPC round-trip including DNR-parity engines."
   (skip-unless (emacs-os--find-daemon-binary))
   (let ((tmp (make-temp-file "emacs-os-ert-" t)))
     (unwind-protect
@@ -81,10 +85,29 @@
             (should (< (abs (- (alist-get 'value calc) 125.0)) 1e-6)))
           (let ((card (emacs-os-rpc "tasks.create" '((title . "ERT Task") (bucket . "Inbox")))))
             (should (equal (alist-get 'title card) "ERT Task")))
+          ;; Tags CRUD + boolean/comparison query
+          (emacs-os-rpc "tags.add" '((files . ["README.org"]) (tags . ["boat" "year=2026"])))
+          (let ((hits (emacs-os-rpc "tags.query" '((query . "boat and year > 2020")))))
+            (should (member "README.org" (append hits nil))))
+          ;; Mail draft + search
+          (let ((d (emacs-os-rpc "mail.draft.create"
+                                 '((to . ["marit@example.org"])
+                                   (subject . "Harbour schedule")
+                                   (body . "High tide at 06:12")))))
+            (should (equal (alist-get 'folder d) "Drafts"))
+            (let ((mh (emacs-os-rpc "mail.search" '((query . "subject:harbour")))))
+              (should (>= (length mh) 1))))
+          ;; Music status
+          (let ((ms (emacs-os-rpc "music.status")))
+            (should (equal (alist-get 'state ms) "stopped")))
+          ;; Fast file find
+          (let ((ff (emacs-os-rpc "fs.find" '((query . "type:file")))))
+            (should (listp (append ff nil))))
+          ;; Dashboard & SVG card helpers
           (let ((buf (emacs-os-dashboard-render)))
             (should (buffer-live-p buf))
             (with-current-buffer buf
-              (should (string-match-p "Tasks (" (buffer-string))))))
+              (should (string-match-p "Good " (buffer-string))))))
       (emacs-os-daemon-stop)
       (delete-directory tmp t))))
 
