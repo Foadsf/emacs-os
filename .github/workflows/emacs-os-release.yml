@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -75,22 +75,23 @@ jobs:
           - arch: x86_64
             runner: windows-2022
             msystem: UCRT64
+            msys_sub: ucrt64
             triplet: x86_64-w64-mingw32
             prefix_pkg: mingw-w64-ucrt-x86_64
-            msys_bin: C:\msys64\ucrt64\bin
           - arch: arm64
             runner: windows-11-arm
             msystem: CLANGARM64
+            msys_sub: clangarm64
             triplet: aarch64-w64-mingw32
             prefix_pkg: mingw-w64-clang-aarch64
-            msys_bin: C:\msys64\clangarm64\bin
     steps:
       - name: Disable Git CRLF on Windows
         shell: pwsh
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: msys2/setup-msys2@v2
+      - id: msys2
+        uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.msystem }}
           update: true
@@ -130,10 +131,13 @@ jobs:
         run: |
           $ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag }}" }
           $out = "dist/emacs-os-$ver-windows-${{ matrix.arch }}.exe"
+          $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $ucrtBin = Join-Path $msysRoot "${{ matrix.msys_sub }}\bin"
+          Write-Host "Using MSYS2 toolchain bin: $ucrtBin"
           python emacs-os/scripts/package_monolith.py `
             --prefix "$PWD/dist/prefix" `
             --daemon "$PWD/emacs-os/target/release/emacs-os-daemon.exe" `
-            --ucrt-bin "${{ matrix.msys_bin }}" `
+            --ucrt-bin "$ucrtBin" `
             --output "$out"
           & $out --print-version
           & $out --selftest

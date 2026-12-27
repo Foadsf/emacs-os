@@ -22,23 +22,55 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def collect_windows_dlls(emacs_bin: pathlib.Path, out_bin_dir: pathlib.Path, ucrt_bin: pathlib.Path | None) -> int:
-    """Copy direct and Emacs dynamic-library runtime DLLs plus transitive deps into out_bin_dir."""
-    if not ucrt_bin or not ucrt_bin.is_dir():
-        return 0
-    ldd = ucrt_bin.parent / "usr" / "bin" / "ldd.exe"
+def _pe_imported_dlls(target: pathlib.Path, ucrt_bin: pathlib.Path) -> list[str]:
+    """Return DLL basenames imported by a Windows PE binary using objdump/llvm-objdump or ldd."""
+    for tool_name in ("llvm-objdump.exe", "objdump.exe"):
+        tool = ucrt_bin / tool_name
+        if tool.is_file():
+            try:
+                out = subprocess.check_output([str(tool), "-p", str(target)], text=True, errors="ignore")
+                names = []
+                for line in out.splitlines():
+                    s = line.strip()
+                    if s.startswith("DLL Name:"):
+                        names.append(s.split(":", 1)[1].strip())
+                if names:
+                    return names
+            except Exception:
+                pass
+    msys_root = ucrt_bin.parent.parent
+    ldd = msys_root / "usr" / "bin" / "ldd.exe"
     if not ldd.exists():
         ldd = pathlib.Path(r"C:\msys64\usr\bin\ldd.exe")
     if not ldd.exists():
-        return 0
+        return []
     env = os.environ.copy()
     env["PATH"] = f"{ucrt_bin};{env.get('PATH', '')}"
+    try:
+        out = subprocess.check_output([str(ldd), str(target)], text=True, env=env, errors="ignore")
+    except Exception:
+        return []
+    names = []
+    for line in out.splitlines():
+        if "=>" not in line:
+            continue
+        rhs = line.split("=>", 1)[1].strip().split(" (")[0].strip()
+        if rhs:
+            names.append(pathlib.Path(rhs).name)
+    return names
+
+
+def collect_windows_dlls(emacs_bin: pathlib.Path, out_bin_dir: pathlib.Path, ucrt_bin: pathlib.Path | None) -> int:
+    """Copy direct and Emacs dynamic-library runtime DLLs plus transitive deps into out_bin_dir."""
+    if not ucrt_bin or not ucrt_bin.is_dir():
+        raise FileNotFoundError(f"Windows toolchain bin directory not found: {ucrt_bin}")
 
     # Seed with emacs.exe plus optional dynamic DLLs Emacs loads via dynamic-library-alist.
     optional_globs = [
         "libsqlite3-*.dll", "libgnutls-*.dll", "libxml2-*.dll", "zlib1.dll",
         "libpng16-*.dll", "libjpeg-*.dll", "libtiff-*.dll", "libwebp-*.dll",
         "libwebpdemux-*.dll", "libwebpmux-*.dll", "libharfbuzz-*.dll", "liblcms2-*.dll",
+        "librsvg-*.dll",
     ]
     queue: list[pathlib.Path] = [emacs_bin]
     seen: set[str] = set()
@@ -53,28 +85,24 @@ def collect_windows_dlls(emacs_bin: pathlib.Path, out_bin_dir: pathlib.Path, ucr
                 queue.append(dst)
                 copied += 1
 
+    # Case-insensitive lookup map of DLLs available in ucrt_bin (ignores Windows System32 DLLs).
+    avail = {p.name.lower(): p for p in ucrt_bin.glob("*.dll") if p.is_file()}
+
     while queue:
         target = queue.pop(0)
-        try:
-            out = subprocess.check_output([str(ldd), str(target)], text=True, env=env, errors="ignore")
-        except Exception:
-            continue
-        for line in out.splitlines():
-            if "=>" not in line:
+        for dll_name in _pe_imported_dlls(target, ucrt_bin):
+            low = dll_name.lower()
+            if low in seen:
                 continue
-            rhs = line.split("=>", 1)[1].strip().split(" (")[0].strip()
-            low = rhs.lower()
-            if not (low.startswith("/ucrt64/") or low.startswith("/clangarm64/") or low.startswith("/mingw64/")):
-                continue
-            win_path = ucrt_bin.parent / rhs.lstrip("/").replace("/", "\\")
-            if not win_path.exists():
-                win_path = ucrt_bin / pathlib.Path(rhs).name
-            if win_path.is_file() and win_path.name.lower() not in seen:
-                seen.add(win_path.name.lower())
-                dst = out_bin_dir / win_path.name
-                shutil.copy2(win_path, dst)
+            src = avail.get(low)
+            if src is not None:
+                seen.add(low)
+                dst = out_bin_dir / src.name
+                shutil.copy2(src, dst)
                 queue.append(dst)
                 copied += 1
+    if copied == 0:
+        raise RuntimeError(f"Bundled 0 runtime DLLs from {ucrt_bin}; refusing to emit broken Windows monolith")
     return copied
 
 
@@ -97,7 +125,15 @@ def stage_runtime(
         raise FileNotFoundError(f"Compiled emacs binary not found under {prefix}")
     emacs_dst = bin_dir / f"emacs{ext}"
     shutil.copy2(emacs_src, emacs_dst)
-    strip_bin = (ucrt_bin / "strip.exe") if (ucrt_bin and (ucrt_bin / "strip.exe").exists()) else shutil.which("strip")
+    strip_bin: pathlib.Path | str | None = None
+    if platform.system() == "Windows":
+        if ucrt_bin:
+            for cand in ("llvm-strip.exe", "strip.exe"):
+                if (ucrt_bin / cand).is_file():
+                    strip_bin = ucrt_bin / cand
+                    break
+    else:
+        strip_bin = shutil.which("strip")
     if strip_bin:
         subprocess.call([str(strip_bin), "--strip-debug", str(emacs_dst)])
 

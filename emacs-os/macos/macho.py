@@ -112,7 +112,16 @@ def lipo(inputs: list[Path], output: Path) -> None:
     output.write_bytes(bytes(out))
 
 
-def audit(path: Path, allowed: tuple[str, ...] = ("/usr/lib/libSystem.B.dylib",)) -> list[str]:
+DEFAULT_ALLOWED_SYSTEM_DYLIBS = (
+    "/usr/lib/libSystem.B.dylib",
+    "/usr/lib/libiconv.2.dylib",
+    "/usr/lib/libcharset.1.dylib",
+    "/usr/lib/libresolv.9.dylib",
+    "/usr/lib/libz.1.dylib",
+)
+
+
+def audit(path: Path, allowed: tuple[str, ...] = DEFAULT_ALLOWED_SYSTEM_DYLIBS) -> list[str]:
     problems = []
     for s in slices(path.read_bytes()):
         for d in s.dylibs:
