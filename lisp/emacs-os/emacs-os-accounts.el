@@ -1,16 +1,12 @@
-;;; emacs-os-accounts.el --- Enclave In-Window Sign-In & 2-Pane Cloud Accounts Hub -*- lexical-binding: t; -*-
+;;; emacs-os-accounts.el --- Accounts, sync and cloud files -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Complete enclave-isolated cloud identity & sign-in experience for Emacs OS:
-;; - Real inline editable Email field & "Keep me signed in" checkbox (zero minibuffer traps)
-;; - Smart automatic provider detection (Microsoft Entra ID / Outlook.com / Google Workspace / Gmail)
-;; - Embedded in-window enclave WebView authentication (NEVER launches host default browser)
-;; - Shared per-session isolated web profile (wiped automatically on ephemeral sign-out/exit)
-;; - RFC 8628 Device Code Flow fallback for pure TUI / SSH sessions
-;; - Responsive 2-Pane Split layout on standard/wide displays, stacked on compact
+;; Sign-in to Microsoft and Google in a window of Emacs OS, never in the
+;; browser of the computer.  Terminals use a code that is entered on another
+;; device.  Below it, what is connected and what can be done with it.
 
 ;;; Code:
 
@@ -20,540 +16,398 @@
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
 (require 'emacs-os-notifications)
+(require 'emacs-os-files)
 
-(defvar emacs-os-auth--poll-timer nil "Active OAuth2 polling timer.")
-(defvar emacs-os-auth--active-flow nil "Current pending OAuth2 flow alist.")
-(defvar emacs-os-auth--google-webview nil "Pending embedded Google enclave WebView session alist.")
-(defvar emacs-os-auth--email "" "Typed email address in the inline sign-in form.")
-(defvar emacs-os-auth--provider-override nil "Optional manual provider override: `microsoft' or `google'.")
-(defvar emacs-os-auth--remember nil "Non-nil when 'Keep me signed in on this computer' is checked.")
-(defvar-local emacs-os-auth--email-widget nil "Inline editable-field widget for email input.")
-(defvar-local emacs-os-cloud--provider "microsoft")
-(defvar-local emacs-os-cloud--folder-id nil)
+(declare-function emacs-os-open-url "emacs-os-apps")
+(declare-function emacs-os-mail-account-setup "emacs-os-mail")
+(declare-function emacs-os-mail-sync-interactive "emacs-os-mail")
+(declare-function emacs-os-session-signin-interactive "emacs-os-session")
+(declare-function emacs-os-session-signout "emacs-os-session")
+(declare-function emacs-os-session-lock "emacs-os-session")
 
 (defconst emacs-os-accounts-buffer "*Emacs OS Accounts*")
-(defconst emacs-os-accounts-status-buffer "*Emacs OS Accounts Status*")
+
+(defvar emacs-os-auth--poll-timer nil "Timer that waits for the end of a sign-in.")
+(defvar emacs-os-auth--active-flow nil "Sign-in in progress.")
+(defvar emacs-os-auth--google-webview nil "Google sign-in without API access, in progress.")
+(defvar emacs-os-auth--email "" "Address typed in the form.")
+(defvar emacs-os-auth--provider-override nil "Provider chosen by hand.")
+(defvar emacs-os-auth--remember nil "Non-nil to keep the workspace after signing out.")
+(defvar-local emacs-os-auth--email-widget nil "Field for the address.")
+
+(defun emacs-os-auth--name (provider)
+  "Return what PROVIDER is called."
+  (pcase provider ("microsoft" "Microsoft") ("google" "Google") (_ "your provider")))
 
 (defun emacs-os-auth--detect-provider (email)
-  "Auto-detect `google' or `microsoft' from EMAIL unless manually overridden."
+  "Return the provider of EMAIL, unless one was chosen by hand."
   (or emacs-os-auth--provider-override
-      (let ((el (downcase (string-trim (or email "")))))
-        (cond
-         ((or (string-suffix-p "@gmail.com" el)
-              (string-suffix-p "@googlemail.com" el))
-          "google")
-         (t "microsoft")))))
+      (if (string-match-p "@\\(?:gmail\\|googlemail\\)\\.com\\'" (downcase (string-trim (or email ""))))
+          "google"
+        "microsoft")))
 
 (defun emacs-os-auth--current-email ()
-  "Read current email string from inline widget if live, else stored state."
-  (if (and (get-buffer emacs-os-accounts-buffer)
-           (with-current-buffer emacs-os-accounts-buffer
-             (and emacs-os-auth--email-widget
-                  (widgetp emacs-os-auth--email-widget))))
-      (string-trim
-       (with-current-buffer emacs-os-accounts-buffer
-         (setq emacs-os-auth--email (or (widget-value emacs-os-auth--email-widget) ""))))
-    (string-trim (or emacs-os-auth--email ""))))
-
-(defun emacs-os-accounts--render-status-panel (status providers &optional inline-p)
-  "Render the Connected Accounts, Enclave Security & Quick Web Apps panel into current buffer."
-  (let* ((active (alist-get 'active_session status))
-         (accounts (append (alist-get 'accounts status) nil))
-         (ms-acc (cl-find-if (lambda (a) (equal (alist-get 'provider a) "microsoft")) accounts))
-         (g-acc (cl-find-if (lambda (a) (equal (alist-get 'provider a) "google")) accounts))
-         (ms-cfg (cl-find-if (lambda (p) (equal (alist-get 'provider p) "microsoft")) providers))
-         (g-cfg (cl-find-if (lambda (p) (equal (alist-get 'provider p) "google")) providers))
-         (pad (if inline-p "   " "  "))
-         (rem-p (alist-get 'remember active)))
-    (insert "\n" pad
-            (emacs-os-svg-icon-string 'cloud (emacs-os-color 'accent) 18 "C")
-            "  "
-            (propertize "Active Enclave & Connected Cloud" 'face 'emacs-os-subtitle-face)
-            "\n" pad
-            (propertize (format "%s  (%s)  ·  %s\n\n"
-                                (or (alist-get 'display_name active) "Local User")
-                                (or (alist-get 'account active) "local@workspace")
-                                (if rem-p "Remembered Enclave" "Ephemeral (wiped on sign-out)"))
-                        'face 'emacs-os-muted-face))
-
-    (insert pad
-            (propertize "Enclave Isolation: " 'face 'emacs-os-muted-face)
-            (propertize "Host browser never opened  ·  Sealed token vault\n\n"
-                        'face 'emacs-os-success-face))
-
-    (let* ((w (max 340 (min 620 (- (if (display-graphic-p) (window-body-width nil t) 520) 44))))
-           (ms-lines
-            (if ms-acc
-                (list (cons (format "Connected: %s" (alist-get 'email ms-acc)) 'success)
-                      (cons (format "Display: %s" (alist-get 'display_name ms-acc)) 'normal)
-                      (cons "Live Graph Sync: Mail, Calendar, To Do, OneDrive" 'muted)
-                      (cons "Shared Enclave SSO: Outlook, Teams, SharePoint" 'muted))
-              (list (cons "Entra ID, Microsoft 365 & Outlook.com" 'normal)
-                    (cons (format "Ready out of the box (tenant: %s)" (or (alist-get 'tenant ms-cfg) "common")) 'success)
-                    (cons "Sign in on the left using the embedded enclave WebView" 'muted))))
-           (g-lines
-            (if g-acc
-                (list (cons (format "Connected: %s" (alist-get 'email g-acc)) 'success)
-                      (cons (format "Display: %s" (alist-get 'display_name g-acc)) 'normal)
-                      (cons (if (equal (alist-get 'scope g-acc) "enclave.webview")
-                                "Shared Enclave SSO: Gmail, Calendar, Drive, Docs"
-                              "Live API Sync: Gmail, Calendar, Tasks, Google Drive")
-                            'muted))
-              (list (cons "Google Workspace & Personal Gmail" 'normal)
-                    (cons (if (alist-get 'configured g-cfg)
-                              "OAuth2 PKCE + Enclave WebView ready"
-                            "Zero-setup Embedded Enclave WebView ready")
-                          'success)
-                    (cons "Type your @gmail.com or Workspace email on the left" 'muted)))))
-      (if (emacs-os-svg-available-p)
-          (progn
-            (insert pad)
-            (emacs-os-ui-insert-card-svg
-             "Microsoft" (if ms-acc "Connected" "Ready") 'cloud ms-lines w 146 (if ms-acc 'success 'accent))
-            (insert "\n")
-            (when ms-acc
-              (insert pad)
-              (emacs-os-ui-insert-pill "Sync All" nil (lambda () (emacs-os-cloud-sync-all "microsoft")) t)
-              (insert " ")
-              (emacs-os-ui-insert-pill "OneDrive" 'folder (lambda () (emacs-os-cloud-drive-open "microsoft")))
-              (insert " ")
-              (emacs-os-ui-insert-pill "Outlook Web" 'mail (lambda () (emacs-os-open-url "https://outlook.office.com/mail/")))
-              (insert " ")
-              (emacs-os-ui-insert-pill "Teams" 'web (lambda () (emacs-os-open-url "https://teams.microsoft.com/")))
-              (insert " ")
-              (emacs-os-ui-insert-pill "Disconnect" nil (lambda () (emacs-os-oauth-disconnect "microsoft")))
-              (insert "\n"))
-            (insert "\n" pad)
-            (emacs-os-ui-insert-card-svg
-             "Google" (if g-acc "Connected" "Ready") 'web g-lines w 146 (if g-acc 'success 'teal))
-            (insert "\n")
-            (when g-acc
-              (insert pad)
-              (when (alist-get 'configured g-cfg)
-                (emacs-os-ui-insert-pill "Sync API" nil (lambda () (emacs-os-cloud-sync-all "google")) t)
-                (insert " ")
-                (emacs-os-ui-insert-pill "Drive Files" 'folder (lambda () (emacs-os-cloud-drive-open "google")))
-                (insert " "))
-              (emacs-os-ui-insert-pill "Gmail Web" 'mail (lambda () (emacs-os-open-url "https://mail.google.com/")))
-              (insert " ")
-              (emacs-os-ui-insert-pill "Google Drive" 'folder (lambda () (emacs-os-open-url "https://drive.google.com/")))
-              (insert " ")
-              (emacs-os-ui-insert-pill "Disconnect" nil (lambda () (emacs-os-oauth-disconnect "google")))
-              (insert "\n"))
-            (insert "\n"))
-        (insert pad "[Microsoft] " (if ms-acc (alist-get 'email ms-acc) "Not connected") "\n"
-                pad "[Google]    " (if g-acc (alist-get 'email g-acc) "Not connected") "\n\n")))
-
-    (insert pad (propertize "Workspace Session Controls\n" 'face 'emacs-os-subtitle-face) pad)
-    (emacs-os-ui-insert-pill "Switch Local" 'user #'emacs-os-session-signin-interactive)
-    (insert " ")
-    (emacs-os-ui-insert-pill "Lock" nil #'emacs-os-session-lock)
-    (insert " ")
-    (emacs-os-ui-insert-pill "Sign Out & Wipe" nil #'emacs-os-session-signout)
-    (insert " ")
-    (emacs-os-ui-insert-pill "Refresh" nil #'emacs-os-accounts-open nil "g")
-    (insert "\n")))
-
-(defun emacs-os-accounts-render ()
-  "Render the responsive Accounts & Embedded Sign-In view (2-Pane Split on wide/standard, 1-Pane on compact)."
-  (let* ((status (emacs-os-rpc-safe "auth.status"))
-         (providers (append (emacs-os-rpc-safe "auth.providers.list") nil))
-         (split-p (>= (emacs-os-ui-workspace-px) 1020))
-         (left-buf (get-buffer-create emacs-os-accounts-buffer))
-         (right-buf (get-buffer-create emacs-os-accounts-status-buffer))
-         (det-prov (emacs-os-auth--detect-provider emacs-os-auth--email)))
-
-    (if split-p
-        (emacs-os-ui-split-master-detail left-buf right-buf 0.48)
-      (emacs-os-ui-clear-workspace)
-      (switch-to-buffer left-buf))
-
-    (with-current-buffer left-buf
-      (let ((inhibit-read-only t))
-        (kill-all-local-variables)
-        (remove-overlays)
-        (erase-buffer)
-        (emacs-os-ui-setup-buffer)
-        (setq-local header-line-format nil)
-        (setq-local truncate-lines nil)
-        (setq-local word-wrap t)
-
-        (insert "\n   "
-                (emacs-os-svg-icon-string 'user (emacs-os-color 'amber) 22 "@")
-                "  "
-                (propertize "Sign in to Emacs OS" 'face 'emacs-os-title-face)
-                "\n   "
-                (propertize "Sign in once inside Emacs OS. Zero host browser. Isolated enclave.\n\n"
-                            'face 'emacs-os-muted-face))
-
-        (when emacs-os-auth--active-flow
-          (let ((st (alist-get 'state emacs-os-auth--active-flow))
-                (msg (alist-get 'message emacs-os-auth--active-flow))
-                (fid (alist-get 'flow_id emacs-os-auth--active-flow))
-                (ucode (alist-get 'user_code emacs-os-auth--active-flow))
-                (vuri (alist-get 'verification_uri emacs-os-auth--active-flow)))
-            (insert "   " (propertize (format "● Sign-In Active (%s): %s\n" st msg) 'face 'emacs-os-amber-face))
-            (when (and ucode (not (string-empty-p ucode)))
-              (insert "   " (propertize (format "Device Code: %s   URL: %s\n" ucode (or vuri "")) 'face 'emacs-os-accent-face)))
-            (insert "   ")
-            (emacs-os-ui-insert-pill "Cancel Sign-In" nil (lambda () (emacs-os-oauth-cancel fid)))
-            (insert "\n\n")))
-
-        (when emacs-os-auth--google-webview
-          (let ((gemail (alist-get 'email emacs-os-auth--google-webview))
-                (wid (alist-get 'webview_id emacs-os-auth--google-webview)))
-            (insert "   " (propertize (format "● Google Sign-In open inside Emacs OS WebView for %s\n" gemail)
-                                      'face 'emacs-os-amber-face))
-            (insert "   " (propertize "Finish signing in inside the embedded window, then click Complete:\n   "
-                                      'face 'emacs-os-muted-face))
-            (emacs-os-ui-insert-pill "Complete Google Sign-In" 'check
-                                     (lambda () (emacs-os-auth--complete-google-webview gemail wid))
-                                     t)
-            (insert " ")
-            (emacs-os-ui-insert-pill "Cancel" nil
-                                     (lambda ()
-                                       (emacs-os-rpc-safe "webview.close" `((id . ,wid)))
-                                       (setq emacs-os-auth--google-webview nil)
-                                       (emacs-os-accounts-render)))
-            (insert "\n\n")))
-
-        (insert "   " (propertize "Work or personal email address\n" 'face 'emacs-os-subtitle-face))
-        (insert "   ")
-        (setq-local emacs-os-auth--email-widget
-                    (widget-create 'editable-field
-                                   :size 38
-                                   :format "%v"
-                                   :value (or emacs-os-auth--email "")
-                                   :notify (lambda (w &rest _)
-                                             (setq emacs-os-auth--email (string-trim (or (widget-value w) ""))))
-                                   :action (lambda (w &rest _)
-                                             (setq emacs-os-auth--email (string-trim (or (widget-value w) "")))
-                                             (emacs-os-auth-submit-inline))))
-        (insert "\n   "
-                (propertize "e.g. name@company.com, name@outlook.com, or name@gmail.com  (Enter to sign in)\n\n"
-                            'face 'emacs-os-muted-face))
-
-        (insert "   " (propertize "Identity Provider  " 'face 'emacs-os-muted-face))
-        (emacs-os-ui-insert-pill "Microsoft (Entra / Outlook)" 'cloud
-                                 (lambda ()
-                                   (emacs-os-auth--current-email)
-                                   (setq emacs-os-auth--provider-override "microsoft")
-                                   (emacs-os-accounts-render))
-                                 (equal det-prov "microsoft"))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Google (Workspace / Gmail)" 'web
-                                 (lambda ()
-                                   (emacs-os-auth--current-email)
-                                   (setq emacs-os-auth--provider-override "google")
-                                   (emacs-os-accounts-render))
-                                 (equal det-prov "google"))
-        (insert "\n\n")
-
-        (insert "   ")
-        (insert-text-button
-         (concat (if emacs-os-auth--remember "[✓] " "[ ] ")
-                 "Keep me signed in on this computer")
-         'face (if emacs-os-auth--remember 'emacs-os-amber-face 'default)
-         'follow-link t
-         'action (lambda (_)
-                   (emacs-os-auth--current-email)
-                   (setq emacs-os-auth--remember (not emacs-os-auth--remember))
-                   (emacs-os-accounts-render)))
-        (insert "\n   "
-                (propertize (if emacs-os-auth--remember
-                                "Session & web profile stay sealed in your local enclave across restarts."
-                              "Ephemeral mode (default): temporary enclave web profile is wiped on sign-out & exit.")
-                            'face 'emacs-os-muted-face)
-                "\n\n")
-
-        (insert "   ")
-        (emacs-os-ui-insert-pill
-         (format "Sign In with %s (In-Window)" (capitalize det-prov))
-         (if (equal det-prov "google") 'web 'cloud)
-         #'emacs-os-auth-submit-inline
-         t)
-        (insert "\n\n")
-
-        (insert "   " (propertize "Terminal & Custom Identity Options\n   " 'face 'emacs-os-muted-face))
-        (emacs-os-ui-insert-pill "Device Code (TUI / SSH)" nil
-                                 (lambda () (emacs-os-oauth-login-device (emacs-os-auth--detect-provider (emacs-os-auth--current-email)))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Custom OAuth Client ID" 'settings
-                                 (lambda () (emacs-os-oauth-configure (emacs-os-auth--detect-provider (emacs-os-auth--current-email)))))
-        (insert "\n")
-
-        (unless split-p
-          (insert "\n   " (propertize (make-string 58 ?─) 'face 'emacs-os-card-border-face) "\n")
-          (emacs-os-accounts--render-status-panel status providers t))
-
-        (use-local-map widget-keymap)
-        (widget-setup)
-        (when (and emacs-os-auth--email-widget (widget-field-start emacs-os-auth--email-widget))
-          (goto-char (widget-field-start emacs-os-auth--email-widget)))))
-
-    (when split-p
-      (with-current-buffer right-buf
-        (let ((inhibit-read-only t))
-          (special-mode)
-          (setq-local cursor-type nil)
-          (emacs-os-ui-setup-buffer 'bg-alt)
-          (setq-local header-line-format nil)
-          (erase-buffer)
-          (emacs-os-accounts--render-status-panel status providers nil)
-          (goto-char (point-min))))))
-
-  (emacs-os-ui-register-responsive emacs-os-accounts-buffer #'emacs-os-accounts-render)
-  (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh)))
+  "Return the address in the form."
+  (string-trim (or emacs-os-auth--email "")))
 
 (defun emacs-os-accounts-open ()
-  "Open the Accounts & Embedded Sign-In Hub."
+  "Show the accounts."
   (interactive)
-  (emacs-os-accounts-render))
+  (emacs-os-ui-show emacs-os-accounts-buffer #'emacs-os-accounts-render
+                    :companion '("*Emacs OS Connected*" emacs-os-accounts--render-status 0.5 120))
+  (emacs-os-auth--focus))
+
+(defun emacs-os-accounts--redraw ()
+  "Fill the visible account views again."
+  (dolist (name (list emacs-os-accounts-buffer "*Emacs OS Connected*"))
+    (when (get-buffer-window name) (emacs-os-ui-render name))))
+
+(defun emacs-os-auth--focus ()
+  "Go to the field for the address."
+  (when (and emacs-os-auth--email-widget (widget-field-start emacs-os-auth--email-widget))
+    (goto-char (widget-field-end emacs-os-auth--email-widget))
+    (setq cursor-type (if (display-graphic-p) 'bar t))))
+
+(defun emacs-os-accounts-render ()
+  "Fill the sign-in form."
+  (let* ((provider (emacs-os-auth--detect-provider emacs-os-auth--email))
+         (name (emacs-os-auth--name provider))
+         (flow emacs-os-auth--active-flow))
+    (emacs-os-ui-insert-header 'user "Accounts" "Sign in for mail, calendar, tasks and cloud files")
+    (cond
+     (flow (emacs-os-auth--insert-flow flow))
+     (emacs-os-auth--google-webview (emacs-os-auth--insert-google-window))
+     (t
+      (insert (propertize "Mail address" 'face 'emacs-os-subtitle-face) "\n")
+      (setq emacs-os-auth--email-widget
+            (widget-create 'editable-field
+                           ;; The size counts spaces, which are narrow in this font.
+                           :size (round (min 44 (- (emacs-os-ui-window-width) 4))
+                                        (emacs-os-ui-string-width " "))
+                           :format "%v" :value emacs-os-auth--email
+                           :notify (lambda (w &rest _) (setq emacs-os-auth--email (string-trim (widget-value w))))
+                           :action (lambda (&rest _) (emacs-os-auth-submit-inline))))
+      (insert "\n\n")
+      (emacs-os-ui-insert-pills
+       (mapcar (lambda (p)
+                 (emacs-os-ui-pill (emacs-os-auth--name p) (if (equal p "google") 'web 'cloud)
+                                   (lambda () (setq emacs-os-auth--provider-override p) (emacs-os-accounts--redraw))
+                                   :primary (equal p provider)))
+               '("microsoft" "google")))
+      (insert "\n")
+      (emacs-os-ui-insert-check "Keep this workspace on this computer after signing out" emacs-os-auth--remember
+                                (lambda () (setq emacs-os-auth--remember (not emacs-os-auth--remember)) (emacs-os-accounts--redraw)))
+      (emacs-os-ui-insert-note
+       (if emacs-os-auth--remember "Its files, mail and sign-in stay until you delete them."
+         "Everything in it is deleted when you sign out."))
+      (insert "\n")
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill (format "Sign in with %s" name) nil #'emacs-os-auth-submit-inline :primary t :key "Enter")
+       (and (display-graphic-p)
+            (emacs-os-ui-pill "Use a code instead" nil (lambda () (emacs-os-oauth-login-device provider)))))
+      (insert "\n")
+      (emacs-os-ui-insert-note
+       (if (display-graphic-p)
+           "The sign-in page opens in a window of Emacs OS, not in your browser."
+         "You get a code to enter on another device, such as your phone."))))
+    (emacs-os-ui-insert-heading "Other mail")
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Add a mail server (IMAP)" 'mail #'emacs-os-mail-account-setup)
+     (emacs-os-ui-pill (format "Own client ID for %s" name) 'settings (lambda () (emacs-os-oauth-configure provider))))
+    (unless (emacs-os-ui-companion-p) (emacs-os-accounts--render-status))
+    ;; The field is the only text that can be edited.
+    (setq buffer-read-only nil)
+    (widget-setup)))
+
+(defun emacs-os-auth--insert-flow (flow)
+  "Insert the state of the sign-in FLOW."
+  (let ((code (alist-get 'user_code flow)) (address (alist-get 'verification_uri flow))
+        (name (emacs-os-auth--name (alist-get 'provider flow))))
+    (setq emacs-os-auth--email-widget nil)
+    (insert (propertize (format "Waiting for %s" name) 'face 'emacs-os-subtitle-face) "\n\n")
+    (if (member code '(nil ""))
+        (emacs-os-ui-insert-note "Finish signing in in the window that opened.")
+      (insert "Open  " (propertize (or address "") 'face 'emacs-os-accent-face) "  on any device and enter the code\n\n"
+              (propertize code 'face '(:height 1.8 :weight bold)) "\n\n"))
+    (emacs-os-ui-insert-pills
+     (and code (not (string-empty-p code))
+          (emacs-os-ui-pill "Copy the code" 'clipboard (lambda () (kill-new code) (message "Copied.")) :primary t))
+     (emacs-os-ui-pill "Cancel" nil (lambda () (emacs-os-oauth-cancel (alist-get 'flow_id flow)))))))
+
+(defun emacs-os-auth--insert-google-window ()
+  "Insert what to do while the Google page is open."
+  (let ((email (alist-get 'email emacs-os-auth--google-webview)) (id (alist-get 'webview_id emacs-os-auth--google-webview)))
+    (setq emacs-os-auth--email-widget nil)
+    (insert (propertize "Sign in on the Google page" 'face 'emacs-os-subtitle-face) "\n\n")
+    (emacs-os-ui-insert-note
+     (format "Sign in as %s in the window that opened, then choose Done. This connects the web pages of Gmail, Calendar and Drive. To get mail and events into Emacs OS itself, Google asks for your own client ID." email))
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Done" 'check (lambda () (emacs-os-auth--complete-google-webview email id)) :primary t)
+     (emacs-os-ui-pill "Cancel" nil (lambda ()
+                                      (emacs-os-rpc-safe "webview.close" `((id . ,id)))
+                                      (setq emacs-os-auth--google-webview nil)
+                                      (emacs-os-accounts--redraw))))))
+
+(defun emacs-os-accounts--render-status ()
+  "Insert what is connected."
+  (let* ((status (emacs-os-rpc "auth.status")) (active (alist-get 'active_session status))
+         (accounts (alist-get 'accounts status)) (servers (emacs-os-rpc-safe "mail.accounts.list")))
+    (emacs-os-ui-insert-heading "Connected")
+    (unless (or accounts servers)
+      (emacs-os-ui-insert-note "Nothing yet."))
+    (dolist (a accounts)
+      (let* ((provider (alist-get 'provider a)) (sync (alist-get 'can_sync a)) (microsoft (equal provider "microsoft")))
+        (insert "\n" (propertize (emacs-os-auth--name provider) 'face '(:weight semi-bold)) "   "
+                (propertize (alist-get 'email a) 'face 'emacs-os-success-face) "\n")
+        (emacs-os-ui-insert-note (if sync "Mail, calendar, tasks and files can be synced."
+                                   "Web pages only; syncing needs your own client ID."))
+        (insert "\n")
+        (emacs-os-ui-insert-pills
+         (and sync (emacs-os-ui-pill "Sync now" 'cloud (lambda () (emacs-os-cloud-sync-all provider)) :primary t))
+         (and sync (emacs-os-ui-pill (if microsoft "OneDrive" "Google Drive") 'folder (lambda () (emacs-os-cloud-drive-open provider))))
+         (and (display-graphic-p)
+              (mapcar (lambda (page) (emacs-os-ui-pill (car page) 'web (lambda () (emacs-os-open-url (cdr page)))))
+                      (if microsoft
+                          '(("Outlook" . "https://outlook.office.com/mail/") ("Teams" . "https://teams.microsoft.com/"))
+                        '(("Gmail" . "https://mail.google.com/") ("Drive" . "https://drive.google.com/")))))
+         (emacs-os-ui-pill "Disconnect" nil (lambda () (emacs-os-oauth-disconnect provider)) :danger t))))
+    (dolist (s servers)
+      (insert "\n" (propertize "Mail server" 'face '(:weight semi-bold)) "   "
+              (propertize (alist-get 'email s) 'face 'emacs-os-success-face) "\n")
+      (emacs-os-ui-insert-note (format "%s, %s" (alist-get 'imap_host s) (alist-get 'smtp_host s))))
+    (when servers
+      (insert "\n")
+      (emacs-os-ui-insert-pills (emacs-os-ui-pill "Get mail" 'mail #'emacs-os-mail-sync-interactive)))
+    (emacs-os-ui-insert-heading "This workspace")
+    (insert "\n")
+    (emacs-os-ui-insert-fields
+     `(("Name" . ,(or (alist-get 'display_name active) ""))
+       ("Account" . ,(or (alist-get 'account active) ""))
+       ("When you sign out" . ,(if (alist-get 'remember active) "its files are kept" "everything is deleted"))))
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Switch workspace" 'user #'emacs-os-session-signin-interactive)
+     (emacs-os-ui-pill "Lock" 'lock #'emacs-os-session-lock)
+     (emacs-os-ui-pill "Sign out" nil #'emacs-os-session-signout :danger t))))
+
+;; Signing in
 
 (defun emacs-os-auth-submit-inline ()
-  "Submit the inline email sign-in form using the embedded enclave WebView (NEVER host browser)."
+  "Sign in with the address in the form."
   (interactive)
-  (let* ((email (emacs-os-auth--current-email))
-         (provider (emacs-os-auth--detect-provider email))
-         (remember emacs-os-auth--remember))
-    (if (not (display-graphic-p))
-        (emacs-os-oauth-login-device provider)
-      (emacs-os-oauth-login provider email remember))))
-
-(defun emacs-os-oauth-configure (provider)
-  "Configure custom OAuth2 Client ID (and Tenant or Client Secret) for PROVIDER."
-  (interactive (list (completing-read "Provider: " '("microsoft" "google" "oidc") nil t)))
-  (let* ((cid (read-string (format "%s OAuth Client ID: " (capitalize provider))))
-         (tenant (if (string= provider "microsoft")
-                     (read-string "Microsoft Tenant (common / organizations / consumers / tenant-guid): " "common")
-                   ""))
-         (csec (if (string= provider "google")
-                   (read-passwd "Google Desktop Client Secret (optional, Enter to skip): ")
-                 ""))
-         (extra (when (string= provider "oidc")
-                  `((auth_endpoint . ,(read-string "OIDC Authorization URL (https://...): "))
-                    (token_endpoint . ,(read-string "OIDC Token URL (https://...): "))
-                    (scope . ,(read-string "Scopes: " "openid email profile"))))))
-    (when (not (string-empty-p (string-trim cid)))
-      (emacs-os-rpc "auth.providers.save"
-                    (append `((provider . ,provider)
-                              (client_id . ,cid)
-                              (client_secret . ,csec)
-                              (tenant . ,tenant))
-                            extra))
-      (emacs-os-notify "Accounts" "Provider configured" (format "%s OAuth2 ready." (capitalize provider)) 'success)
-      (emacs-os-accounts-render))))
+  (let* ((email (emacs-os-auth--current-email)) (provider (emacs-os-auth--detect-provider email)))
+    (cond ((not (display-graphic-p)) (emacs-os-oauth-login-device provider))
+          ((and (not (string-empty-p email)) (not (string-match-p "\\`[^ @]+@[^ @]+\\.[^ @]+\\'" email)))
+           (message "%s is not a mail address." email))
+          (t (emacs-os-oauth-login provider email emacs-os-auth--remember)))))
 
 (defun emacs-os-oauth-login (provider &optional email remember)
-  "Start embedded enclave WebView sign-in for PROVIDER (`microsoft', `google', or `oidc').
-NEVER launches the host OS default browser."
-  (interactive (list (completing-read "Sign in with: " '("microsoft" "google" "oidc") nil t)))
-  (let* ((hint (or email (emacs-os-auth--current-email)))
-         (rem (if remember t :false))
-         (rect (emacs-os-ui-frame-embed-rect 520 660))
-         (params (append `((provider . ,provider)
-                           (open_embedded . t)
-                           (remember . ,rem))
-                         (when (and hint (string-match-p "@" hint))
-                           `((login_hint . ,hint)))
-                         rect))
-         (res (condition-case err
-                  (emacs-os-rpc "auth.oauth.start_embedded" params)
-                (error (list (cons 'error (error-message-string err)))))))
-    (if-let ((err (alist-get 'error res)))
-        (if (string= provider "google")
-            (let* ((gemail (if (and hint (string-match-p "@" hint)) hint "user@gmail.com"))
-                   (gparams (append `((email . ,gemail) (remember . ,rem)) rect))
-                   (gres (condition-case gerr
-                             (emacs-os-rpc "auth.webview.start_google" gparams)
-                           (error (list (cons 'error (error-message-string gerr)))))))
-              (if-let ((ge (alist-get 'error gres)))
-                  (emacs-os-notify "Google Sign-In" "Unable to open WebView" ge 'warning)
-                (setq emacs-os-auth--google-webview
-                      `((email . ,gemail)
-                        (webview_id . ,(alist-get 'id gres))
-                        (remember . ,remember)))
-                (emacs-os-notify "Google Sign-In" "Embedded Sign-In Opened"
-                                 "Sign in inside the isolated Emacs OS window." 'info)
-                (emacs-os-accounts-render)))
-          (emacs-os-notify "Accounts" "Sign-In Error" err 'warning)
-          (message "Sign-In Error: %s" err))
-      (setq emacs-os-auth--active-flow res)
-      (emacs-os-notify "Accounts" "Embedded Sign-In Opened"
-                       (format "Complete %s sign-in inside Emacs OS (isolated enclave)." (capitalize provider)) 'info)
-      (emacs-os-accounts-render)
-      (emacs-os-auth--start-poller (alist-get 'flow_id res) remember))))
+  "Sign in with PROVIDER as EMAIL; REMEMBER the workspace afterwards."
+  (interactive (list (emacs-os-ui-choose "Sign in with: " '(("Microsoft" . "microsoft") ("Google" . "google")))))
+  (let ((rect (emacs-os-ui-frame-embed-rect 520 680)) (keep (if remember t :false))
+        (hint (and email (string-search "@" email) email)))
+    (condition-case err
+        (progn
+          (setq emacs-os-auth--active-flow
+                (emacs-os-rpc "auth.oauth.start_embedded"
+                              `((provider . ,provider) (open_embedded . t) (remember . ,keep)
+                                ,@(and hint `((login_hint . ,hint))) ,@rect)))
+          (emacs-os-accounts-open)
+          (emacs-os-auth--start-poller (alist-get 'flow_id emacs-os-auth--active-flow) remember))
+      (emacs-os-rpc-error
+       (if (not (equal provider "google"))
+           (emacs-os-notify "Accounts" "Sign-in did not start" (emacs-os-error-text err) 'error)
+         ;; Without a client ID, Google still offers its web pages.
+         (let ((email (or hint (emacs-os-ui-read "Google address: ") (user-error "No address given"))))
+           (setq emacs-os-auth--google-webview
+                 `((email . ,email) (remember . ,remember)
+                   (webview_id . ,(alist-get 'id (emacs-os-rpc "auth.webview.start_google"
+                                                               `((email . ,email) (remember . ,keep) ,@rect))))))
+           (emacs-os-accounts-open)))))))
 
-(defun emacs-os-auth--complete-google-webview (email wid)
-  "Finalize embedded Google enclave WebView sign-in for EMAIL."
-  (let* ((rem (if (alist-get 'remember emacs-os-auth--google-webview) t :false))
-         (res (condition-case err
-                  (emacs-os-rpc "auth.webview.complete_google"
-                                `((email . ,email) (webview_id . ,wid) (remember . ,rem)))
-                (error (list (cons 'error (error-message-string err)))))))
+(defun emacs-os-auth--complete-google-webview (email id)
+  "Connect EMAIL, which signed in on the Google page in window ID."
+  (let ((keep (if (alist-get 'remember emacs-os-auth--google-webview) t :false)))
+    (emacs-os-rpc "auth.webview.complete_google" `((email . ,email) (webview_id . ,id) (remember . ,keep)))
     (setq emacs-os-auth--google-webview nil)
-    (if-let ((err (alist-get 'error res)))
-        (emacs-os-notify "Google Sign-In" "Failed" err 'warning)
-      (emacs-os-notify "Google Sign-In" "Connected"
-                       (format "Signed in as %s (shared enclave WebView active)." email) 'success))
-    (emacs-os-accounts-render)
-    (when (fboundp 'emacs-os-dashboard-render) (emacs-os-dashboard-render))))
-
-(defun emacs-os-oauth-cancel (flow-id)
-  "Cancel active OAuth flow FLOW-ID and immediately close its embedded WebView."
-  (when emacs-os-auth--poll-timer
-    (cancel-timer emacs-os-auth--poll-timer)
-    (setq emacs-os-auth--poll-timer nil))
-  (emacs-os-rpc-safe "auth.oauth.cancel" `((flow_id . ,flow-id)))
-  (setq emacs-os-auth--active-flow nil)
-  (emacs-os-notify "Accounts" "Cancelled" "Embedded sign-in closed." 'info)
-  (emacs-os-accounts-render))
+    (emacs-os-notify "Accounts" "Google is connected" email 'success)
+    (emacs-os-accounts--redraw)))
 
 (defun emacs-os-oauth-login-device (provider)
-  "Start RFC 8628 Device Code Flow for PROVIDER (works in pure TUI / SSH sessions)."
-  (interactive (list (completing-read "Device Code sign-in with: " '("microsoft" "google") nil t)))
-  (let ((res (condition-case err
-                 (emacs-os-rpc "auth.oauth.start_device" `((provider . ,provider)))
-               (error (list (cons 'error (error-message-string err)))))))
-    (if-let ((err (alist-get 'error res)))
-        (emacs-os-notify "Accounts" "Device Login Error" err 'warning)
-      (setq emacs-os-auth--active-flow res)
-      (emacs-os-notify "Accounts"
-                       (format "Code: %s" (or (alist-get 'user_code res) ""))
-                       (or (alist-get 'message res) "Open verification URL and enter code.")
-                       'info)
-      (emacs-os-accounts-render)
-      (emacs-os-auth--start-poller (alist-get 'flow_id res) emacs-os-auth--remember))))
+  "Sign in with PROVIDER by a code that is entered on another device."
+  (interactive (list (emacs-os-ui-choose "Sign in with: " '(("Microsoft" . "microsoft") ("Google" . "google")))))
+  (emacs-os-ui-async
+   "Asking for a code" "auth.oauth.start_device" `((provider . ,provider))
+   (lambda (flow)
+     (setq emacs-os-auth--active-flow flow)
+     (emacs-os-accounts-open)
+     (emacs-os-auth--start-poller (alist-get 'flow_id flow) emacs-os-auth--remember))
+   (lambda (text) (emacs-os-notify "Accounts" "No code" text 'error))))
 
-(defun emacs-os-auth--start-poller (flow-id &optional remember)
-  "Poll daemon until OAuth flow FLOW-ID completes, errors, cancels, or expires."
+(defun emacs-os-auth--start-poller (flow-id remember)
+  "Wait for the end of sign-in FLOW-ID; REMEMBER is kept with it."
+  (emacs-os-auth--stop-poller)
+  (setq emacs-os-auth--poll-timer
+        (run-at-time
+         2 nil
+         (lambda ()
+           (emacs-os-rpc-async
+            "auth.oauth.poll" `((flow_id . ,flow-id) (remember . ,(if remember t :false)))
+            (lambda (flow)
+              (when emacs-os-auth--active-flow
+                (pcase (alist-get 'state flow)
+                  ("completed" (emacs-os-auth--ended "Signed in" flow 'success))
+                  ((or "error" "expired" "cancelled") (emacs-os-auth--ended "Not signed in" flow 'warning))
+                  (_ (emacs-os-auth--start-poller flow-id remember)))))
+            (lambda (text) (emacs-os-auth--ended "Not signed in" `((message . ,text)) 'error)))))))
+
+(defun emacs-os-auth--stop-poller ()
+  "Stop waiting for a sign-in."
   (when emacs-os-auth--poll-timer (cancel-timer emacs-os-auth--poll-timer))
-  (let ((rem-val (if remember t :false)))
-    (setq emacs-os-auth--poll-timer
-          (run-at-time 1.5 1.5
-                       (lambda ()
-                         (let ((st (emacs-os-rpc-safe "auth.oauth.poll"
-                                                      `((flow_id . ,flow-id) (remember . ,rem-val)))))
-                           (when st
-                             (setq emacs-os-auth--active-flow st)
-                             (pcase (alist-get 'state st)
-                               ("completed"
-                                (cancel-timer emacs-os-auth--poll-timer)
-                                (setq emacs-os-auth--poll-timer nil
-                                      emacs-os-auth--active-flow nil)
-                                (emacs-os-notify "Accounts" "Signed In" (or (alist-get 'message st) "Connected") 'success)
-                                (when (get-buffer emacs-os-accounts-buffer) (emacs-os-accounts-render))
-                                (when (fboundp 'emacs-os-dashboard-render) (emacs-os-dashboard-render)))
-                               ((or "error" "expired" "cancelled")
-                                (cancel-timer emacs-os-auth--poll-timer)
-                                (setq emacs-os-auth--poll-timer nil
-                                      emacs-os-auth--active-flow nil)
-                                (emacs-os-notify "Accounts" "Sign-In Ended" (or (alist-get 'message st) "Cancelled") 'warning)
-                                (when (get-buffer emacs-os-accounts-buffer) (emacs-os-accounts-render)))))))))))
+  (setq emacs-os-auth--poll-timer nil))
+
+(defun emacs-os-auth--ended (title flow level)
+  "Tell with TITLE and LEVEL how the sign-in FLOW ended."
+  (emacs-os-auth--stop-poller)
+  (setq emacs-os-auth--active-flow nil)
+  (emacs-os-notify "Accounts" title (or (alist-get 'message flow) "") level)
+  (emacs-os-accounts--redraw))
+
+(defun emacs-os-oauth-cancel (flow-id)
+  "Give up sign-in FLOW-ID."
+  (emacs-os-auth--stop-poller)
+  (setq emacs-os-auth--active-flow nil)
+  (emacs-os-rpc-safe "auth.oauth.cancel" `((flow_id . ,flow-id)))
+  (emacs-os-accounts--redraw))
+
+(defun emacs-os-oauth-configure (provider)
+  "Use an own client ID for PROVIDER."
+  (interactive (list (emacs-os-ui-choose "Provider: " '(("Microsoft" . "microsoft") ("Google" . "google")))))
+  (let* ((name (emacs-os-auth--name provider))
+         (id (or (emacs-os-ui-read (format "Client ID of your %s app: " name)) (user-error "No client ID given")))
+         (tenant (if (equal provider "microsoft") (read-string "Tenant (common, organizations, consumers or an ID): " "common") ""))
+         (secret (if (equal provider "google") (read-passwd "Client secret (empty if it has none): ") "")))
+    (emacs-os-rpc "auth.providers.save"
+                  `((provider . ,provider) (client_id . ,id) (client_secret . ,secret) (tenant . ,tenant)))
+    (message "%s will use your client ID." name)
+    (emacs-os-accounts--redraw)))
 
 (defun emacs-os-oauth-disconnect (provider)
-  "Disconnect PROVIDER and remove its tokens from the enclave vault."
-  (interactive (list (completing-read "Disconnect provider: " '("microsoft" "google" "oidc") nil t)))
-  (when (yes-or-no-p (format "Disconnect %s account and delete stored tokens? " (capitalize provider)))
+  "Disconnect PROVIDER."
+  (interactive (list (emacs-os-ui-choose "Disconnect: " '(("Microsoft" . "microsoft") ("Google" . "google")))))
+  (when (yes-or-no-p (format "Disconnect %s? What was synced stays. " (emacs-os-auth--name provider)))
     (emacs-os-rpc "auth.oauth.disconnect" `((provider . ,provider)))
-    (emacs-os-notify "Accounts" "Disconnected" (capitalize provider) 'info)
-    (emacs-os-accounts-render)))
+    (emacs-os-accounts--redraw)
+    (message "Disconnected %s." (emacs-os-auth--name provider))))
 
-(defun emacs-os-session-signin-interactive ()
-  "Switch or sign into a local/ephemeral workspace enclave."
+;; Syncing
+
+(defun emacs-os-cloud--account (prompt)
+  "Return a provider that can be synced; ask with PROMPT if there are several."
+  (let ((accounts (seq-filter (lambda (a) (alist-get 'can_sync a)) (alist-get 'accounts (emacs-os-rpc "auth.status")))))
+    (cond ((null accounts) nil)
+          ((cdr accounts)
+           (emacs-os-ui-choose prompt (mapcar (lambda (a) (cons (format "%s (%s)" (emacs-os-auth--name (alist-get 'provider a)) (alist-get 'email a))
+                                                                (alist-get 'provider a)))
+                                              accounts)))
+          (t (alist-get 'provider (car accounts))))))
+
+(defun emacs-os-cloud-sync-all (&optional provider)
+  "Get mail, events and tasks from PROVIDER."
   (interactive)
-  (let* ((acct (read-string "Account email or handle: " "guest@workspace"))
-         (disp (read-string "Display name: " "Guest User"))
-         (rem (yes-or-no-p "Remember this profile on disk (No = ephemeral, wiped on sign-out)? ")))
-    (emacs-os-rpc "session.signin" `((account . ,acct) (display_name . ,disp) (remember . ,(if rem t :false))))
-    (emacs-os-notify "Session" "Switched Enclave" (format "%s (%s)" disp (if rem "remembered" "ephemeral")) 'success)
-    (emacs-os-accounts-render)))
+  (let ((provider (or provider (emacs-os-cloud--account "Sync: "))))
+    (if (null provider)
+        (progn (message "Connect a Microsoft or Google account first.") (emacs-os-accounts-open))
+      (emacs-os-ui-async
+       (format "Syncing %s" (emacs-os-auth--name provider)) "cloud.sync_all" `((provider . ,provider))
+       (lambda (report)
+         (emacs-os-ui-refresh-all)
+         (let ((warnings (alist-get 'warnings report)))
+           (emacs-os-notify "Sync" (format "%s is up to date" (emacs-os-auth--name provider))
+                            (concat (format "%s new messages, %s events, %s tasks." (alist-get 'mail_synced report)
+                                            (alist-get 'calendar_synced report) (alist-get 'tasks_synced report))
+                                    (if warnings (concat " " (string-join warnings " ")) ""))
+                            (if warnings 'warning 'success))))))))
 
-(defun emacs-os-cloud-sync-all (provider)
-  "Sync Mail, Calendar, Tasks, and Cloud Drive metadata from PROVIDER (`microsoft' or `google')."
-  (interactive (list (completing-read "Sync cloud provider: " '("microsoft" "google") nil t)))
-  (let ((rep (condition-case err
-                 (emacs-os-rpc "cloud.sync_all" `((provider . ,provider)))
-               (error (list (cons 'error (error-message-string err)))))))
-    (if-let ((err (alist-get 'error rep)))
-        (emacs-os-notify "Cloud Sync" "Sync Failed" err 'warning)
-      (emacs-os-notify "Cloud Sync"
-                       (format "%s Synced" (capitalize provider))
-                       (format "Mail +%s · Calendar +%s · Tasks +%s · Drive %s items"
-                               (alist-get 'mail_synced rep)
-                               (alist-get 'calendar_synced rep)
-                               (alist-get 'tasks_synced rep)
-                               (alist-get 'drive_items rep))
-                       'success)
-      (when (fboundp 'emacs-os-dashboard-render) (emacs-os-dashboard-render)))))
+;; Cloud files
 
-(defun emacs-os-cloud-drive-open (&optional provider folder-id)
-  "Browse OneDrive (Microsoft) or Google Drive (Google) inside Emacs OS."
+(defvar emacs-os-cloud--provider nil "Provider whose files are shown.")
+(defvar emacs-os-cloud--path nil "Folders down to the one shown, innermost first: (ID . NAME).")
+(defvar emacs-os-cloud--items nil "Files in it, `loading', or the text of an error.")
+
+(defun emacs-os-cloud-drive-open (&optional provider)
+  "Show the cloud files of PROVIDER."
   (interactive)
-  (emacs-os-ui-clear-workspace)
-  (let* ((prov (or provider (completing-read "Cloud Drive: " '("microsoft" "google") nil t)))
-         (items (condition-case err
-                    (emacs-os-rpc "cloud.drive.list"
-                                  `((provider . ,prov)
-                                    ,@(when folder-id `((folder_id . ,folder-id)))))
-                  (error (list (cons 'error (error-message-string err))))))
-         (buf (get-buffer-create "*Emacs OS Cloud Drive*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (setq-local cursor-type nil)
-        (emacs-os-ui-setup-buffer)
-        (setq emacs-os-cloud--provider prov
-              emacs-os-cloud--folder-id folder-id)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'cloud (emacs-os-color 'amber) 20 "C")
-                "  "
-                (propertize (if (string= prov "microsoft") "OneDrive" "Google Drive") 'face 'emacs-os-title-face)
-                "\n\n  ")
-        (emacs-os-ui-insert-pill "Root" 'folder (lambda () (emacs-os-cloud-drive-open prov nil)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Upload Local File" nil
-                                 (lambda ()
-                                   (let* ((rel (read-string "Workspace file path to upload: "))
-                                          (rname (file-name-nondirectory rel)))
-                                     (emacs-os-rpc "cloud.drive.upload" `((provider . ,prov) (rel_path . ,rel) (remote_name . ,rname)))
-                                     (emacs-os-notify "Cloud Drive" "Uploaded" rname 'success)
-                                     (emacs-os-cloud-drive-open prov folder-id)))
-                                 t)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Open Web Drive" 'web
-                                 (lambda ()
-                                   (emacs-os-open-url
-                                    (if (string= prov "microsoft") "https://onedrive.live.com/" "https://drive.google.com/"))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Accounts" 'user #'emacs-os-accounts-open)
-        (insert "\n\n")
-        (if (and (consp items) (alist-get 'error items))
-            (insert "  " (propertize (format "%s\n" (alist-get 'error items)) 'face 'emacs-os-warning-face))
-          (dolist (it (append items nil))
-            (let ((id (alist-get 'id it))
-                  (name (alist-get 'name it))
-                  (dirp (alist-get 'is_folder it))
-                  (sz (or (alist-get 'size it) 0)))
-              (insert "  " (emacs-os-svg-icon-string (if dirp 'folder 'file) (emacs-os-color (if dirp 'accent 'muted)) 16 (if dirp "▸" "·")) "  ")
-              (insert-text-button
-               (truncate-string-to-width name 40 nil nil "…")
-               'face (if dirp '(:weight semi-bold) 'default)
-               'follow-link t
-               'action (lambda (_)
+  (setq emacs-os-cloud--provider (or provider (emacs-os-cloud--account "Cloud files of: "))
+        emacs-os-cloud--path nil)
+  (emacs-os-cloud--load))
+
+(defun emacs-os-cloud--load ()
+  "Get the files of the current folder and show them."
+  (let ((provider emacs-os-cloud--provider) (path emacs-os-cloud--path))
+    (setq emacs-os-cloud--items 'loading)
+    (emacs-os-ui-show "*Emacs OS Cloud Drive*" #'emacs-os-cloud--render :max-width 140)
+    (when provider
+      (cl-flet ((finish (items)
+                  (when (and (equal provider emacs-os-cloud--provider) (eq path emacs-os-cloud--path))
+                    (setq emacs-os-cloud--items items)
+                    (emacs-os-ui-render "*Emacs OS Cloud Drive*"))))
+        (emacs-os-ui-async "Loading files" "cloud.drive.list"
+                           `((provider . ,provider) ,@(and path `((folder_id . ,(caar path)))))
+                           #'finish #'finish)))))
+
+(defun emacs-os-cloud--render ()
+  "Fill the list of cloud files."
+  (let ((provider emacs-os-cloud--provider) (items emacs-os-cloud--items))
+    (emacs-os-ui-insert-header
+     'cloud (pcase provider ("microsoft" "OneDrive") ("google" "Google Drive") (_ "Cloud Drive"))
+     (string-join (cons "Files" (reverse (mapcar #'cdr emacs-os-cloud--path))) "  ›  "))
+    (if (null provider)
+        (emacs-os-ui-insert-empty 'cloud "No cloud files yet" "Connect a Microsoft account, or Google with your own client ID."
+                                  (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open :primary t))
+      (emacs-os-ui-insert-pills
+       (and emacs-os-cloud--path (emacs-os-ui-pill "Up" nil (lambda () (pop emacs-os-cloud--path) (emacs-os-cloud--load))))
+       (emacs-os-ui-pill "Upload a file" nil #'emacs-os-cloud--upload)
+       (emacs-os-ui-pill "Reload" nil #'emacs-os-cloud--load)
+       (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open))
+      (insert "\n")
+      (cond
+       ((eq items 'loading) (emacs-os-ui-insert-note "Loading..."))
+       ((stringp items) (emacs-os-ui-insert-empty 'warning "The files could not be loaded" items))
+       ((null items) (emacs-os-ui-insert-note "This folder is empty."))
+       (t (dolist (item items)
+            (let ((id (alist-get 'id item)) (name (alist-get 'name item)) (dirp (alist-get 'is_folder item)))
+              (emacs-os-ui-insert-row
+               `((,name :flex 1 :icon ,(emacs-os-files--icon-for name dirp))
+                 (,(emacs-os-ui-when (alist-get 'modified item)) :width 13 :from 60 :face emacs-os-muted-face)
+                 (,(if dirp "" (emacs-os-files--human-size (alist-get 'size item))) :width 9 :align right :face emacs-os-muted-face))
+               :id id :data item
+               :action (lambda ()
                          (if dirp
-                             (emacs-os-cloud-drive-open prov id)
-                           (let ((dst (read-string "Download to workspace path: " name)))
-                             (emacs-os-rpc "cloud.drive.download" `((provider . ,prov) (item_id . ,id) (dest_rel . ,dst)))
-                             (emacs-os-notify "Cloud Drive" "Downloaded" dst 'success)))))
-              (insert (propertize " " 'display '(space :align-to 48))
-                      (propertize (if dirp "Folder" (format "%d B" sz)) 'face 'emacs-os-muted-face)
-                      "\n"))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+                             (progn (push (cons id name) emacs-os-cloud--path) (emacs-os-cloud--load))
+                           (emacs-os-cloud--download id name)))))))))))
+
+(defun emacs-os-cloud--download (id name)
+  "Copy cloud file ID called NAME into the workspace."
+  (let ((dest (emacs-os-files--join (emacs-os-files-pick-folder (format "Copy %s to: " name)) name)))
+    (when (or (not (file-exists-p (emacs-os--enclave-abs-path dest))) (yes-or-no-p (format "%s exists already. Replace it? " dest)))
+      (emacs-os-ui-async (format "Copying %s" name) "cloud.drive.download"
+                         `((provider . ,emacs-os-cloud--provider) (item_id . ,id) (dest_rel . ,dest))
+                         (lambda (_) (emacs-os-notify "Cloud Drive" "Copied to the workspace" dest 'success))))))
+
+(defun emacs-os-cloud--upload ()
+  "Copy a workspace file to the top folder of the cloud files."
+  (interactive)
+  (when-let* ((file (emacs-os-files-pick "Upload: ")))
+    (let ((name (file-name-nondirectory file)))
+      (when (yes-or-no-p (format "Upload %s to %s? " name (emacs-os-auth--name emacs-os-cloud--provider)))
+        (emacs-os-ui-async (format "Uploading %s" name) "cloud.drive.upload"
+                           `((provider . ,emacs-os-cloud--provider) (rel_path . ,file) (remote_name . ,name))
+                           (lambda (_)
+                             (emacs-os-notify "Cloud Drive" "Uploaded" name 'success)
+                             (emacs-os-cloud--load)))))))
 
 (provide 'emacs-os-accounts)
 ;;; emacs-os-accounts.el ends here

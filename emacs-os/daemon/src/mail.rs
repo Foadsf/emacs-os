@@ -1,20 +1,22 @@
-//! Full DNR-parity Email Client Engine:
-//! - Encrypted-enclave local mailbox store (Inbox, Starred, Drafts, Sent, Archive, Trash)
-//! - Attachments (attach enclave files, save attachments to enclave, "Send files by mail")
-//! - Search query parser (`from:`, `to:`, `subject:`, `is:unread`, `is:starred`, `has:attachment`, `folder:`, `date:7d`)
-//! - Reply, Reply-All, Forward, Star, Read/Unread, Move, Delete/Trash
-//! - Safe tracker-free HTML sanitizer (strips scripts, styles, remote tracking pixels)
-//! - Real IMAP4rev1-over-TLS & SMTP-over-TLS via pure-Rust `rustls` + `webpki-roots`
-//!   (ZERO OpenSSL / macOS Security.framework dependency; NEVER auto-sends without explicit user action).
+//! Mail store and client.
+//!
+//! - Mailbox in the user's enclave (Inbox, Drafts, Sent, Archive, Trash)
+//! - Search (`from:`, `to:`, `subject:`, `is:unread`, `is:starred`,
+//!   `has:attachment`, `folder:`, `date:7d`)
+//! - IMAP and SMTP over TLS with pure-Rust `rustls`
+//! - Nothing is sent unless the caller has the user's confirmation
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use mail_builder::headers::address::Address;
+use mail_builder::MessageBuilder;
+use mail_parser::{MessageParser, MimeHeaders};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,8 +26,12 @@ pub struct MailAttachment {
     pub content_type: String,
     #[serde(default)]
     pub enclave_rel: Option<String>,
-    #[serde(default)]
+    /// Contents in the store itself, as versions up to 0.5 wrote them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_b64: Option<String>,
+    /// Name of the file in `mail-files` that has the contents.
+    #[serde(default)]
+    pub blob: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +50,11 @@ pub struct MailEntry {
     pub received_at: String,
     #[serde(default)]
     pub attachments: Vec<MailAttachment>,
+    #[serde(default)]
+    pub message_id: String,
+    /// Message-ID of the message that a draft answers.
+    #[serde(default)]
+    pub in_reply_to: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,17 +87,13 @@ pub fn load_messages(meta_dir: &Path) -> Vec<MailEntry> {
             to: vec!["local@workspace".into()],
             cc: vec![],
             subject: "Welcome to Emacs OS Mail".into(),
-            body: "Full IMAP/SMTP TLS mail client built right in.\n\n- Configure any IMAP/SMTP account in Accounts (passwords kept out of plaintext logs).\n- Search with from:, subject:, is:unread, is:starred, has:attachment, date:7d.\n- Reply, Reply-All, Forward, save attachments, or send files directly from File Explorer.\n- Remote images and tracking scripts are blocked automatically.\n".into(),
+            body: "This mailbox is stored in your workspace.\n\n- Accounts: connect Microsoft or Google, or add any IMAP/SMTP account.\n- Search with from:, subject:, is:unread, is:starred, has:attachment, date:7d.\n- Messages are shown as text. Remote images and scripts are never loaded.\n- Nothing is sent before you confirm it.\n".into(),
             unread: true,
             starred: true,
             received_at: Utc::now().to_rfc3339(),
-            attachments: vec![MailAttachment {
-                name: "quick-start.txt".into(),
-                size_bytes: 128,
-                content_type: "text/plain".into(),
-                enclave_rel: None,
-                data_b64: Some(b64_encode(b"Emacs OS Mail Quick Start\nPress n to compose, r to reply, f to forward, / to search.\n")),
-            }],
+            attachments: vec![],
+            message_id: String::new(),
+            in_reply_to: String::new(),
         },
     ]
 }
@@ -115,7 +122,8 @@ pub fn save_account(meta_dir: &Path, acc: MailAccount) -> Result<Vec<MailAccount
 }
 
 pub fn search_messages(meta_dir: &Path, folder: Option<&str>, raw_query: &str) -> Vec<MailEntry> {
-    let items = load_messages(meta_dir);
+    let mut items = load_messages(meta_dir);
+    items.sort_by(|a, b| b.received_at.cmp(&a.received_at));
     let mut from_f: Option<String> = None;
     let mut to_f: Option<String> = None;
     let mut subj_f: Option<String> = None;
@@ -207,31 +215,77 @@ pub fn search_messages(meta_dir: &Path, folder: Option<&str>, raw_query: &str) -
         .collect()
 }
 
-pub fn create_draft(
-    meta_dir: &Path,
-    to: Vec<String>,
-    cc: Vec<String>,
-    subject: &str,
-    body: &str,
-    attachments: Vec<MailAttachment>,
-) -> Result<MailEntry, String> {
+/// What the user wrote.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DraftInput {
+    /// Draft to replace; empty for a new one.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub in_reply_to: String,
+}
+
+pub fn save_draft(meta_dir: &Path, input: DraftInput, attachments: Vec<MailAttachment>) -> Result<MailEntry, String> {
     let mut items = load_messages(meta_dir);
+    let is_draft = |m: &MailEntry| m.id == input.id && m.folder == "Drafts";
+    let id = if items.iter().any(is_draft) {
+        input.id.clone()
+    } else {
+        format!("draft-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0))
+    };
+    items.retain(|m| m.id != id);
+    let clean = |v: Vec<String>| v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let msg = MailEntry {
-        id: format!("draft-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        id,
         folder: "Drafts".into(),
-        from: "local@workspace".into(),
-        to,
-        cc,
-        subject: subject.to_string(),
-        body: sanitize_html_if_needed(body),
+        from: String::new(),
+        to: clean(input.to),
+        cc: clean(input.cc),
+        subject: input.subject.replace(['\r', '\n'], " "),
+        body: input.body,
         unread: false,
         starred: false,
         received_at: Utc::now().to_rfc3339(),
         attachments,
+        message_id: String::new(),
+        in_reply_to: input.in_reply_to,
     };
     items.insert(0, msg.clone());
     save_messages(meta_dir, &items)?;
     Ok(msg)
+}
+
+/// Send draft ID with SEND, then file it under Sent.
+pub fn send_draft(
+    meta_dir: &Path,
+    id: &str,
+    from: &str,
+    send: impl FnOnce(&MailEntry) -> Result<(), String>,
+) -> Result<(), String> {
+    let msg = {
+        let _stores = crate::net::store_guard(meta_dir)?;
+        load_messages(meta_dir)
+            .into_iter()
+            .find(|m| m.id == id && m.folder == "Drafts")
+            .ok_or("This draft does not exist any more")?
+    };
+    send(&msg)?;
+    let _stores = crate::net::store_guard(meta_dir)?;
+    let mut items = load_messages(meta_dir);
+    if let Some(m) = items.iter_mut().find(|m| m.id == id) {
+        m.folder = "Sent".into();
+        m.from = from.to_string();
+        m.received_at = Utc::now().to_rfc3339();
+    }
+    save_messages(meta_dir, &items)
 }
 
 pub fn set_flags(meta_dir: &Path, id: &str, unread: Option<bool>, starred: Option<bool>) -> Result<MailEntry, String> {
@@ -272,10 +326,16 @@ pub fn delete_message(meta_dir: &Path, id: &str) -> Result<bool, String> {
             return Ok(true);
         }
     }
-    let before = items.len();
-    items.retain(|m| m.id != id);
+    let Some(i) = items.iter().position(|m| m.id == id) else { return Ok(false) };
+    let gone = items.remove(i);
     save_messages(meta_dir, &items)?;
-    Ok(items.len() < before)
+    remember_deleted(meta_dir, id)?;
+    for blob in gone.attachments.iter().filter_map(|a| a.blob.as_ref()) {
+        if !items.iter().any(|m| m.attachments.iter().any(|a| a.blob.as_ref() == Some(blob))) {
+            let _ = fs::remove_file(blob_path(meta_dir, blob));
+        }
+    }
+    Ok(true)
 }
 
 pub fn save_attachment_to_path(meta_dir: &Path, msg_id: &str, att_name: &str, dest_path: &Path) -> Result<u64, String> {
@@ -289,260 +349,465 @@ pub fn save_attachment_to_path(meta_dir: &Path, msg_id: &str, att_name: &str, de
         .iter()
         .find(|a| a.name == att_name)
         .ok_or_else(|| format!("Attachment '{}' not found", att_name))?;
-    if let Some(ref b64) = att.data_b64 {
-        let bytes = b64_decode(b64)?;
-        crate::enclave::atomic_write(dest_path, &bytes)?;
-        return Ok(bytes.len() as u64);
-    }
-    Err("Attachment has no embedded payload".into())
+    let bytes = attachment_data(meta_dir, att)?;
+    crate::enclave::atomic_write(dest_path, &bytes)?;
+    Ok(bytes.len() as u64)
 }
 
-/// Strip dangerous HTML tags (`<script>`, `<style>`, remote `<img>` tracking pixels) into clean text.
-pub fn sanitize_html_if_needed(raw: &str) -> String {
-    let low = raw.to_ascii_lowercase();
-    if !(low.contains("<html") || low.contains("<body") || low.contains("<div") || low.contains("<p>")) {
-        return raw.to_string();
-    }
-    let mut cleaned = strip_block(&raw, "script");
-    cleaned = strip_block(&cleaned, "style");
-    let mut out = String::with_capacity(cleaned.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    for c in cleaned.chars() {
-        match c {
-            '<' => {
-                in_tag = true;
-                tag_buf.clear();
+/// Messages deleted for good, which a sync must not bring back.
+fn load_deleted(meta_dir: &Path) -> Vec<String> {
+    fs::read_to_string(meta_dir.join("mail_deleted.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn remember_deleted(meta_dir: &Path, id: &str) -> Result<(), String> {
+    let mut ids = load_deleted(meta_dir);
+    ids.push(id.to_string());
+    let excess = ids.len().saturating_sub(5000);
+    let raw = serde_json::to_string(&ids[excess..]).map_err(|e| e.to_string())?;
+    crate::enclave::atomic_write(&meta_dir.join("mail_deleted.json"), raw.as_bytes())
+}
+
+type Tls = BufReader<StreamOwned<ClientConnection, TcpStream>>;
+
+fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let limit = std::time::Duration::from_secs(12);
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Server '{}' not found: {}", host, e))?;
+    let mut last = format!("Server '{}' has no address", host);
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(tcp) => {
+                let _ = tcp.set_read_timeout(Some(limit));
+                let _ = tcp.set_write_timeout(Some(limit));
+                return Ok(tcp);
             }
-            '>' => {
-                in_tag = false;
-                let t = tag_buf.trim().to_ascii_lowercase();
-                if t.starts_with("br") || t.starts_with("/p") || t.starts_with("/div") || t.starts_with("/tr") {
-                    out.push('\n');
-                } else if t.starts_with("img") {
-                    out.push_str("[remote image blocked]");
-                }
-            }
-            _ if in_tag => tag_buf.push(c),
-            _ => out.push(c),
+            Err(e) => last = format!("Cannot connect to {}:{}: {}", host, port, e),
         }
     }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_string()
+    Err(last)
 }
 
-fn strip_block(s: &str, tag: &str) -> String {
-    let mut out = s.to_string();
-    let open = format!("<{}", tag);
-    let close = format!("</{}>", tag);
-    loop {
-        let low = out.to_ascii_lowercase();
-        let Some(a) = low.find(&open) else { break };
-        let b = low[a..].find(&close).map(|x| a + x + close.len()).unwrap_or(out.len());
-        out.replace_range(a..b, "");
-    }
-    out
-}
-
-fn tls_connect(host: &str, port: u16) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+fn tls_wrap(tcp: TcpStream, host: &str) -> Result<Tls, String> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    // The same provider as in ureq; the other one needs a C compiler and NASM.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_root_certificates(root_store)
         .with_no_client_auth();
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|_| format!("Invalid TLS host '{}'", host))?;
+    let server_name = ServerName::try_from(host.to_string()).map_err(|_| format!("Invalid TLS host '{}'", host))?;
     let conn = ClientConnection::new(Arc::new(config), server_name).map_err(|e| e.to_string())?;
-    let tcp = TcpStream::connect((host, port)).map_err(|e| format!("Connect {}:{} failed: {}", host, port, e))?;
-    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(12)));
-    let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(12)));
-    Ok(StreamOwned::new(conn, tcp))
+    Ok(BufReader::new(StreamOwned::new(conn, tcp)))
 }
 
-/// Real IMAP4rev1-over-TLS inbox sync (fetches latest headers into enclave cache).
-pub fn sync_imap_inbox(meta_dir: &Path, acc: &MailAccount, password: &str, limit: usize) -> Result<usize, String> {
-    let stream = tls_connect(&acc.imap_host, acc.imap_port)?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+// ---------------------------------------------------------------------------
+// Messages from a server
+// ---------------------------------------------------------------------------
 
-    imap_cmd(&mut reader, "A1", &format!("LOGIN \"{}\" \"{}\"", escape_imap(&acc.username), escape_imap(password)))?;
-    let sel = imap_cmd(&mut reader, "A2", "SELECT INBOX")?;
-    let mut exists = 0usize;
-    for l in &sel {
-        let parts: Vec<&str> = l.split_whitespace().collect();
-        if parts.len() >= 3 && parts[0] == "*" && parts[2].eq_ignore_ascii_case("EXISTS") {
-            exists = parts[1].parse().unwrap_or(0);
-        }
-    }
-    if exists == 0 {
-        let _ = imap_cmd(&mut reader, "A9", "LOGOUT");
-        return Ok(0);
-    }
-    let start = exists.saturating_sub(limit.clamp(1, 50)) + 1;
-    let fetched = imap_cmd(
-        &mut reader,
-        "A3",
-        &format!("FETCH {}:{} (FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])", start, exists),
-    )?;
-    let _ = imap_cmd(&mut reader, "A9", "LOGOUT");
+/// What a server's mailbox listing says about a message.
+pub struct RemoteMessage {
+    pub id: String,
+    pub unread: bool,
+    pub starred: bool,
+}
 
-    let mut msgs = load_messages(meta_dir);
-    let mut imported = 0usize;
-    let mut cur_from = String::new();
-    let mut cur_subj = String::new();
-    let mut cur_date = String::new();
-    let mut cur_unread = true;
-    let mut cur_seq = String::new();
+/// Larger messages are not downloaded completely.
+const MAX_MESSAGE: u64 = 25 * 1024 * 1024;
 
-    let flush = |msgs: &mut Vec<MailEntry>, imported: &mut usize, seq: &str, from: &str, subj: &str, date: &str, unread: bool| {
-        if seq.is_empty() || (from.is_empty() && subj.is_empty()) {
-            return;
-        }
-        let id = format!("imap-{}-{}", acc.id, seq);
-        if !msgs.iter().any(|m| m.id == id) {
-            msgs.insert(
-                0,
-                MailEntry {
-                    id,
-                    folder: "Inbox".into(),
-                    from: from.to_string(),
-                    to: vec![acc.email.clone()],
-                    cc: vec![],
-                    subject: if subj.is_empty() { "(No subject)".into() } else { subj.to_string() },
-                    body: format!("Synced via IMAP from {} ({})", acc.imap_host, date),
-                    unread,
-                    starred: false,
-                    received_at: Utc::now().to_rfc3339(),
-                    attachments: vec![],
-                },
-            );
-            *imported += 1;
-        }
+pub fn read_limited(r: impl Read) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    r.take(MAX_MESSAGE).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Update the flags of the LISTED messages and FETCH the ones that are new.
+/// Returns how many were added.
+pub fn merge_remote(
+    meta_dir: &Path,
+    listed: &[RemoteMessage],
+    mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<usize, String> {
+    let known: std::collections::HashSet<String> = {
+        let _stores = crate::net::store_guard(meta_dir)?;
+        load_messages(meta_dir).into_iter().map(|m| m.id).chain(load_deleted(meta_dir)).collect()
     };
-
-    for l in fetched {
-        let tr = l.trim();
-        if tr.starts_with('*') && tr.contains("FETCH") {
-            flush(&mut msgs, &mut imported, &cur_seq, &cur_from, &cur_subj, &cur_date, cur_unread);
-            cur_seq = tr.split_whitespace().nth(1).unwrap_or("").to_string();
-            cur_from.clear();
-            cur_subj.clear();
-            cur_date.clear();
-            cur_unread = !tr.contains("\\Seen");
-        } else if let Some(v) = strip_header_ci(tr, "from:") {
-            cur_from = v;
-        } else if let Some(v) = strip_header_ci(tr, "subject:") {
-            cur_subj = v;
-        } else if let Some(v) = strip_header_ci(tr, "date:") {
-            cur_date = v;
+    let mut fetched = Vec::new();
+    let mut failure = None;
+    for m in listed.iter().filter(|m| !known.contains(&m.id)) {
+        match fetch(&m.id) {
+            Ok(raw) => fetched.push((m, raw)),
+            Err(e) => {
+                // Keep what arrived before the connection broke.
+                failure = Some(e);
+                break;
+            }
         }
     }
-    flush(&mut msgs, &mut imported, &cur_seq, &cur_from, &cur_subj, &cur_date, cur_unread);
+
+    let _stores = crate::net::store_guard(meta_dir)?;
+    let mut msgs = load_messages(meta_dir);
+    for m in &mut msgs {
+        if let Some(r) = listed.iter().find(|r| r.id == m.id) {
+            m.unread = r.unread;
+            m.starred = r.starred;
+        }
+    }
+    let mut added = 0;
+    for (r, raw) in fetched {
+        if msgs.iter().any(|m| m.id == r.id) {
+            continue;
+        }
+        let mut entry = entry_from_mime(meta_dir, &r.id, &raw)?;
+        entry.unread = r.unread;
+        entry.starred = r.starred;
+        msgs.push(entry);
+        added += 1;
+    }
+    msgs.sort_by(|a, b| b.received_at.cmp(&a.received_at));
     save_messages(meta_dir, &msgs)?;
-    Ok(imported)
+    match failure {
+        Some(e) if added == 0 => Err(e),
+        _ => Ok(added),
+    }
 }
 
-/// Real SMTP-over-TLS submission (called ONLY after explicit user confirmation).
-pub fn send_smtp_tls(acc: &MailAccount, password: &str, msg: &MailEntry) -> Result<(), String> {
-    if msg.to.is_empty() {
-        return Err("No recipients specified".into());
+/// Convert an RFC 5322 message.  HTML-only messages become text, so nothing
+/// in them is ever run or loaded from the network.
+fn entry_from_mime(meta_dir: &Path, id: &str, raw: &[u8]) -> Result<MailEntry, String> {
+    let msg = MessageParser::default().parse(raw).ok_or("The message cannot be read")?;
+    let addresses = |a: Option<&mail_parser::Address>| -> Vec<String> {
+        a.into_iter()
+            .flat_map(|a| a.iter())
+            .filter_map(|a| {
+                let addr = a.address()?;
+                Some(match a.name() {
+                    Some(n) if n != addr => format!("{} <{}>", n, addr),
+                    _ => addr.to_string(),
+                })
+            })
+            .collect()
+    };
+    let mut attachments = Vec::new();
+    for part in msg.attachments() {
+        let data = part.contents();
+        attachments.push(MailAttachment {
+            name: safe_file_name(part.attachment_name().unwrap_or("attachment")),
+            size_bytes: data.len() as u64,
+            content_type: part
+                .content_type()
+                .map(|t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or("octet-stream")))
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            enclave_rel: None,
+            data_b64: None,
+            blob: Some(store_blob(meta_dir, data)?),
+        });
     }
-    let stream = tls_connect(&acc.smtp_host, acc.smtp_port)?;
-    let mut reader = BufReader::new(stream);
-    smtp_expect(&mut reader, "220")?;
-    smtp_send(&mut reader, "EHLO emacs-os.local\r\n", "250")?;
-    let auth_plain = b64_encode(format!("\0{}\0{}", acc.username, password).as_bytes());
-    smtp_send(&mut reader, &format!("AUTH PLAIN {}\r\n", auth_plain), "235")?;
-    smtp_send(&mut reader, &format!("MAIL FROM:<{}>\r\n", acc.email), "250")?;
-    for rcpt in msg.to.iter().chain(msg.cc.iter()) {
-        smtp_send(&mut reader, &format!("RCPT TO:<{}>\r\n", rcpt.trim()), "250")?;
+    let received = msg
+        .date()
+        .and_then(|d| DateTime::<Utc>::from_timestamp(d.to_timestamp(), 0))
+        .unwrap_or_else(Utc::now);
+    Ok(MailEntry {
+        id: id.to_string(),
+        folder: "Inbox".into(),
+        from: addresses(msg.from()).into_iter().next().unwrap_or_else(|| "(unknown sender)".into()),
+        to: addresses(msg.to()),
+        cc: addresses(msg.cc()),
+        subject: msg.subject().filter(|s| !s.trim().is_empty()).unwrap_or("(No subject)").to_string(),
+        body: msg.body_text(0).map(|b| b.replace("\r\n", "\n")).unwrap_or_default(),
+        unread: true,
+        starred: false,
+        received_at: received.to_rfc3339(),
+        attachments,
+        message_id: msg.message_id().unwrap_or("").to_string(),
+        in_reply_to: String::new(),
+    })
+}
+
+/// A name from a message, reduced to a file name.
+fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c })
+        .collect();
+    let clean = clean.trim_matches([' ', '.']);
+    if clean.is_empty() { "attachment".into() } else { clean.to_string() }
+}
+
+// Attachments are files of their own, named after their contents: the list of
+// messages is read and sent to the client often.
+
+fn blob_path(meta_dir: &Path, blob: &str) -> PathBuf {
+    meta_dir.join("mail-files").join(blob)
+}
+
+pub fn store_blob(meta_dir: &Path, data: &[u8]) -> Result<String, String> {
+    let name = crate::apps::sha256_hex(data);
+    let path = blob_path(meta_dir, &name);
+    if !path.is_file() {
+        crate::enclave::atomic_write(&path, data)?;
     }
-    smtp_send(&mut reader, "DATA\r\n", "354")?;
-    let payload = format!(
-        "From: {}\r\nTo: {}\r\nSubject: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n",
-        acc.email,
-        msg.to.join(", "),
-        msg.subject,
-        msg.body.replace("\n.", "\n..")
-    );
-    smtp_send(&mut reader, &payload, "250")?;
-    let _ = smtp_send(&mut reader, "QUIT\r\n", "221");
+    Ok(name)
+}
+
+fn attachment_data(meta_dir: &Path, att: &MailAttachment) -> Result<Vec<u8>, String> {
+    match (&att.blob, &att.data_b64) {
+        (Some(b), _) => fs::read(blob_path(meta_dir, b)).map_err(|e| format!("'{}' is missing: {}", att.name, e)),
+        (None, Some(b64)) => b64_decode(b64),
+        (None, None) => Err(format!("'{}' has no contents", att.name)),
+    }
+}
+
+/// Fetch the newest LIMIT messages of the inbox.
+pub fn sync_imap_inbox(meta_dir: &Path, acc: &MailAccount, password: &str, limit: usize) -> Result<usize, String> {
+    let tls = tls_wrap(tcp_connect(&acc.imap_host, acc.imap_port)?, &acc.imap_host)?;
+    imap_session(tls, meta_dir, acc, password, limit)
+}
+
+fn imap_session<S: Read + Write>(
+    mut conn: BufReader<S>,
+    meta_dir: &Path,
+    acc: &MailAccount,
+    password: &str,
+    limit: usize,
+) -> Result<usize, String> {
+    if imap_response(&mut conn)?.is_none() {
+        return Err("The mail server closed the connection".into());
+    }
+    imap_cmd(&mut conn, &format!("LOGIN {} {}", imap_quote(&acc.username)?, imap_quote(password)?))?;
+    let mut exists = 0usize;
+    let mut validity = String::new();
+    for (text, _) in imap_cmd(&mut conn, "SELECT INBOX")? {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("EXISTS")) {
+            exists = words[1].parse().unwrap_or(0);
+        }
+        if let Some(rest) = text.split("[UIDVALIDITY ").nth(1) {
+            validity = rest.split(']').next().unwrap_or("").to_string();
+        }
+    }
+    let mut added = 0;
+    if exists > 0 {
+        let first = exists.saturating_sub(limit.clamp(1, 200)) + 1;
+        // Message numbers change when messages are deleted; UIDs do not.
+        let prefix = format!("imap-{}-{}-", acc.id, validity);
+        let listed: Vec<RemoteMessage> = imap_cmd(&mut conn, &format!("FETCH {}:{} (UID FLAGS)", first, exists))?
+            .iter()
+            .filter_map(|(text, _)| {
+                let uid = text.split("UID ").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?;
+                Some(RemoteMessage {
+                    id: format!("{}{}", prefix, uid),
+                    unread: !text.contains("\\Seen"),
+                    starred: text.contains("\\Flagged"),
+                })
+            })
+            .collect();
+        added = merge_remote(meta_dir, &listed, |id| {
+            // PEEK: looking at a message here must not mark it as read there.
+            imap_cmd(&mut conn, &format!("UID FETCH {} BODY.PEEK[]<0.{}>", &id[prefix.len()..], MAX_MESSAGE))?
+                .into_iter()
+                .find_map(|(_, literal)| literal)
+                .ok_or_else(|| "The mail server did not send the message".to_string())
+        })?;
+    }
+    let _ = imap_cmd(&mut conn, "LOGOUT");
+    Ok(added)
+}
+
+/// One response: its text and the literal (counted data) in it, if any.
+type ImapResponse = (String, Option<Vec<u8>>);
+
+fn imap_response<S: Read + Write>(conn: &mut BufReader<S>) -> Result<Option<ImapResponse>, String> {
+    let mut text = String::new();
+    let mut literal = None;
+    loop {
+        let mut line = Vec::new();
+        conn.read_until(b'\n', &mut line).map_err(|e| format!("Mail server: {}", e))?;
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end();
+        text.push_str(line);
+        // "{123}" at the end of a line: that many bytes follow, then the
+        // response goes on.
+        let size = line
+            .strip_suffix('}')
+            .and_then(|l| l.rsplit_once('{'))
+            .and_then(|(_, n)| n.parse::<u64>().ok());
+        let Some(size) = size else { return Ok(Some((text, literal))) };
+        if size > MAX_MESSAGE {
+            return Err("The mail server sent too much data".into());
+        }
+        let mut data = vec![0; size as usize];
+        conn.read_exact(&mut data).map_err(|e| format!("Mail server: {}", e))?;
+        literal = Some(data);
+    }
+}
+
+fn imap_cmd<S: Read + Write>(conn: &mut BufReader<S>, cmd: &str) -> Result<Vec<ImapResponse>, String> {
+    let send = |c: &mut BufReader<S>| {
+        c.get_mut().write_all(format!("A1 {}\r\n", cmd).as_bytes())?;
+        c.get_mut().flush()
+    };
+    send(conn).map_err(|e| format!("Mail server: {}", e))?;
+    let mut out = Vec::new();
+    while let Some(resp) = imap_response(conn)? {
+        match resp.0.strip_prefix("A1 ") {
+            Some(status) if status.to_ascii_uppercase().starts_with("OK") => return Ok(out),
+            Some(status) => return Err(format!("The mail server answered: {}", status)),
+            None => out.push(resp),
+        }
+    }
+    Err("The mail server closed the connection".into())
+}
+
+fn imap_quote(s: &str) -> Result<String, String> {
+    if s.chars().any(char::is_control) {
+        return Err("User name or password contains a control character".into());
+    }
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+// ---------------------------------------------------------------------------
+// Sending.  Only called after the user confirmed.
+// ---------------------------------------------------------------------------
+
+/// The bare address in "Name <address>".
+fn bare_address(s: &str) -> Result<&str, String> {
+    let addr = match s.rsplit_once('<') {
+        Some((_, rest)) => rest.trim_end().strip_suffix('>').unwrap_or(rest),
+        None => s,
+    }
+    .trim();
+    let ok = addr.split_once('@').is_some_and(|(u, d)| !u.is_empty() && !d.is_empty() && !d.contains('@'))
+        && !addr.chars().any(|c| c.is_whitespace() || "<>,;".contains(c))
+        && !s.chars().any(char::is_control);
+    if ok { Ok(addr) } else { Err(format!("'{}' is not a mail address", s.trim())) }
+}
+
+fn address(s: &str) -> Result<Address<'_>, String> {
+    let addr = bare_address(s)?;
+    let name = s.split('<').next().unwrap_or("").trim().trim_matches('"');
+    Ok(if name.is_empty() || name == addr {
+        Address::from(addr)
+    } else {
+        Address::from((name, addr))
+    })
+}
+
+/// Build the message to transmit.  FROM is the sender's address.
+pub fn build_mime(meta_dir: &Path, from: &str, msg: &MailEntry) -> Result<Vec<u8>, String> {
+    if msg.to.is_empty() && msg.cc.is_empty() {
+        return Err("The message has no recipients".into());
+    }
+    fn list(v: &[String]) -> Result<Vec<Address<'_>>, String> {
+        v.iter().map(|s| address(s)).collect()
+    }
+    let from_addr = bare_address(from)?;
+    let domain = from_addr.rsplit('@').next().unwrap_or("localhost");
+    let mut b = MessageBuilder::new()
+        .from(address(from)?)
+        .to(Address::new_list(list(&msg.to)?))
+        .subject(msg.subject.as_str())
+        .date(Utc::now().timestamp())
+        // The default would contain the name of this computer.
+        .message_id(format!("{:032x}@{}", rand::random::<u128>(), domain))
+        .text_body(msg.body.as_str());
+    if !msg.cc.is_empty() {
+        b = b.cc(Address::new_list(list(&msg.cc)?));
+    }
+    if !msg.in_reply_to.is_empty() {
+        b = b.in_reply_to(msg.in_reply_to.as_str()).references(msg.in_reply_to.as_str());
+    }
+    for att in &msg.attachments {
+        b = b.attachment(att.content_type.as_str(), att.name.as_str(), attachment_data(meta_dir, att)?);
+    }
+    b.write_to_vec().map_err(|e| e.to_string())
+}
+
+/// Submit a message.  Port 465 is encrypted from the start; on any other port
+/// the connection must switch to TLS (STARTTLS) before anything is sent.
+pub fn send_smtp(meta_dir: &Path, acc: &MailAccount, password: &str, msg: &MailEntry) -> Result<(), String> {
+    let mime = build_mime(meta_dir, &acc.email, msg)?;
+    let tcp = tcp_connect(&acc.smtp_host, acc.smtp_port)?;
+    let mut conn = if acc.smtp_port == 465 {
+        let mut conn = tls_wrap(tcp, &acc.smtp_host)?;
+        smtp_reply(&mut conn, "220")?;
+        conn
+    } else {
+        let mut plain = BufReader::new(tcp);
+        smtp_reply(&mut plain, "220")?;
+        smtp_cmd(&mut plain, "EHLO localhost", "250")?;
+        smtp_cmd(&mut plain, "STARTTLS", "220")
+            .map_err(|e| format!("The server offers no encryption on port {}: {}", acc.smtp_port, e))?;
+        tls_wrap(plain.into_inner(), &acc.smtp_host)?
+    };
+    smtp_submit(&mut conn, acc, password, msg, &mime)
+}
+
+fn smtp_submit<S: Read + Write>(
+    conn: &mut BufReader<S>,
+    acc: &MailAccount,
+    password: &str,
+    msg: &MailEntry,
+    mime: &[u8],
+) -> Result<(), String> {
+    smtp_cmd(conn, "EHLO localhost", "250")?;
+    let secret = b64_encode(format!("\0{}\0{}", acc.username, password).as_bytes());
+    smtp_cmd(conn, &format!("AUTH PLAIN {}", secret), "235").map_err(|e| format!("Sign-in failed. {}", e))?;
+    smtp_cmd(conn, &format!("MAIL FROM:<{}>", bare_address(&acc.email)?), "250")?;
+    for rcpt in msg.to.iter().chain(&msg.cc) {
+        smtp_cmd(conn, &format!("RCPT TO:<{}>", bare_address(rcpt)?), "25")?;
+    }
+    smtp_cmd(conn, "DATA", "354")?;
+    // A line that starts with a dot gets another one (RFC 5321, 4.5.2).
+    let mut data = Vec::with_capacity(mime.len() + 64);
+    for line in mime.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b".") {
+            data.push(b'.');
+        }
+        data.extend_from_slice(line);
+    }
+    if !data.ends_with(b"\r\n") {
+        data.extend_from_slice(b"\r\n");
+    }
+    data.extend_from_slice(b".");
+    conn.get_mut().write_all(&data).map_err(|e| format!("Mail server: {}", e))?;
+    smtp_cmd(conn, "", "250")?;
+    let _ = smtp_cmd(conn, "QUIT", "221");
     Ok(())
 }
 
-fn imap_cmd(
-    reader: &mut BufReader<StreamOwned<ClientConnection, TcpStream>>,
-    tag: &str,
-    cmd: &str,
-) -> Result<Vec<String>, String> {
-    let full = format!("{} {}\r\n", tag, cmd);
-    reader.get_mut().write_all(full.as_bytes()).map_err(|e| e.to_string())?;
-    reader.get_mut().flush().map_err(|e| e.to_string())?;
-    let mut lines = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        let is_done = line.starts_with(&format!("{} ", tag));
-        if is_done {
-            if !line.contains(" OK") {
-                return Err(format!("IMAP error: {}", line.trim()));
-            }
-            break;
-        }
-        lines.push(line);
-    }
-    Ok(lines)
+fn smtp_cmd<S: Read + Write>(conn: &mut BufReader<S>, cmd: &str, expect: &str) -> Result<(), String> {
+    let w = conn.get_mut();
+    w.write_all(format!("{}\r\n", cmd).as_bytes())
+        .and_then(|()| w.flush())
+        .map_err(|e| format!("Mail server: {}", e))?;
+    smtp_reply(conn, expect)
 }
 
-fn smtp_send(
-    reader: &mut BufReader<StreamOwned<ClientConnection, TcpStream>>,
-    cmd: &str,
-    expect_code: &str,
-) -> Result<(), String> {
-    reader.get_mut().write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
-    reader.get_mut().flush().map_err(|e| e.to_string())?;
-    smtp_expect(reader, expect_code)
-}
-
-fn smtp_expect(
-    reader: &mut BufReader<StreamOwned<ClientConnection, TcpStream>>,
-    expect_code: &str,
-) -> Result<(), String> {
+fn smtp_reply<S: Read + Write>(conn: &mut BufReader<S>, expect: &str) -> Result<(), String> {
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("SMTP connection closed unexpectedly".into());
+        if conn.read_line(&mut line).map_err(|e| format!("Mail server: {}", e))? == 0 {
+            return Err("The mail server closed the connection".into());
         }
-        if !line.starts_with(expect_code) {
-            return Err(format!("SMTP expected {}, got: {}", expect_code, line.trim()));
+        if !line.starts_with(expect) {
+            return Err(format!("The mail server answered: {}", line.trim()));
         }
-        if line.len() >= 4 && &line[3..4] != "-" {
+        // "250-" continues, "250 " ends the reply.
+        if line.as_bytes().get(3) != Some(&b'-') {
             return Ok(());
         }
     }
-}
-
-fn strip_header_ci(line: &str, prefix: &str) -> Option<String> {
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(line[prefix.len()..].trim().to_string())
-    } else {
-        None
-    }
-}
-
-fn escape_imap(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 pub fn b64_encode(input: &[u8]) -> String {
@@ -598,34 +863,150 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    #[test]
-    fn test_mail_search_flags_attachments_and_sanitizer() {
-        let dir = tempdir().unwrap();
-        let d = create_draft(
-            dir.path(),
-            vec!["marit@example.org".into()],
-            vec![],
-            "Tide tables for December",
-            "<html><body><script>evil()</script><p>High water at 06:12</p><img src='https://track.example/px.gif'/></body></html>",
-            vec![MailAttachment {
-                name: "tides.csv".into(),
-                size_bytes: 12,
-                content_type: "text/csv".into(),
-                enclave_rel: None,
-                data_b64: Some(b64_encode(b"time,m\n06:12,2.4")),
-            }],
-        )
-        .unwrap();
-        assert!(!d.body.contains("evil()"));
-        assert!(d.body.contains("[remote image blocked]"));
+    fn draft(dir: &Path, to: &str, subject: &str, body: &str) -> MailEntry {
+        let att = MailAttachment {
+            name: "tides.csv".into(),
+            size_bytes: 16,
+            content_type: "text/csv".into(),
+            enclave_rel: None,
+            data_b64: None,
+            blob: Some(store_blob(dir, b"time,m\n06:12,2.4").unwrap()),
+        };
+        let input = DraftInput {
+            to: vec![to.into()],
+            subject: subject.into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        save_draft(dir, input, vec![att]).unwrap()
+    }
 
+    fn account() -> MailAccount {
+        MailAccount {
+            id: "a".into(),
+            label: "Test".into(),
+            email: "ada@example.org".into(),
+            imap_host: String::new(),
+            imap_port: 993,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            username: "ada".into(),
+            keyring_key: String::new(),
+        }
+    }
+
+    /// A server that answers from a script and records what it was sent.
+    struct Script {
+        answers: std::io::Cursor<Vec<u8>>,
+        sent: Vec<u8>,
+    }
+    impl Script {
+        fn new(answers: &str) -> BufReader<Script> {
+            BufReader::new(Script { answers: std::io::Cursor::new(answers.as_bytes().to_vec()), sent: vec![] })
+        }
+    }
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.answers.read(buf)
+        }
+    }
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_search_flags_and_attachments() {
+        let dir = tempdir().unwrap();
+        let d = draft(dir.path(), "marit@example.org", "Tide tables for December", "High water at 06:12");
         set_flags(dir.path(), &d.id, Some(true), Some(true)).unwrap();
-        let hits = search_messages(dir.path(), None, "subject:tide is:starred has:attachment");
-        assert_eq!(hits.len(), 1);
+        assert_eq!(search_messages(dir.path(), None, "subject:tide is:starred has:attachment").len(), 1);
+        assert_eq!(search_messages(dir.path(), None, "subject:tide from:nobody").len(), 0);
 
         let saved = dir.path().join("tides_out.csv");
-        let n = save_attachment_to_path(dir.path(), &d.id, "tides.csv", &saved).unwrap();
-        assert!(n > 0);
+        save_attachment_to_path(dir.path(), &d.id, "tides.csv", &saved).unwrap();
         assert!(fs::read_to_string(&saved).unwrap().contains("06:12"));
+
+        // Into the trash first, then for good, together with its files.
+        let blob = blob_path(dir.path(), d.attachments[0].blob.as_ref().unwrap());
+        assert!(delete_message(dir.path(), &d.id).unwrap() && blob.exists());
+        assert!(delete_message(dir.path(), &d.id).unwrap() && !blob.exists());
+        assert_eq!(load_deleted(dir.path()), [d.id]);
+    }
+
+    #[test]
+    fn test_saving_a_draft_again_replaces_it() {
+        let dir = tempdir().unwrap();
+        let d = draft(dir.path(), "bob@example.org", "One", "x");
+        let again = DraftInput { id: d.id.clone(), subject: "Two".into(), ..Default::default() };
+        assert_eq!(save_draft(dir.path(), again, vec![]).unwrap().id, d.id);
+        let drafts = search_messages(dir.path(), Some("Drafts"), "");
+        assert_eq!((drafts.len(), drafts[0].subject.as_str()), (1, "Two"));
+    }
+
+    #[test]
+    fn test_imap_session_reads_messages_flags_and_literals() {
+        let dir = tempdir().unwrap();
+        let body = "From: =?utf-8?Q?J=C3=B8rgen?= <jorgen@example.org>\r\nTo: ada@example.org, Bob <bob@example.org>\r\nSubject: =?utf-8?B?VGlkZSDinJM=?=\r\nDate: Mon, 28 Dec 2026 10:00:00 +0100\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>High <b>water</b></p><script>evil()</script>\r\n--b\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"../../x.csv\"\r\n\r\na,b\r\n--b--\r\n";
+        let mut conn = Script::new(&format!(
+            "* OK ready\r\nA1 OK in\r\n* 7 EXISTS\r\n* OK [UIDVALIDITY 99] ok\r\nA1 OK selected\r\n\
+             * 7 FETCH (UID 1204 FLAGS (\\Flagged))\r\nA1 OK\r\n\
+             * 7 FETCH (UID 1204 BODY[]<0> {{{}}}\r\n{})\r\nA1 OK\r\n* BYE\r\nA1 OK\r\n",
+            body.len(),
+            body
+        ));
+        let greeting = std::mem::replace(&mut conn, Script::new(""));
+        assert_eq!(imap_session(greeting, dir.path(), &account(), "s\"e\\cret", 20).unwrap(), 1);
+        let all = search_messages(dir.path(), Some("Inbox"), "subject:tide");
+        let m = &all[0];
+        assert_eq!(m.id, "imap-a-99-1204");
+        assert_eq!(m.from, "J\u{f8}rgen <jorgen@example.org>");
+        assert_eq!(m.to, ["ada@example.org", "Bob <bob@example.org>"]);
+        assert_eq!(m.subject, "Tide \u{2713}");
+        assert_eq!(m.received_at, "2026-12-28T09:00:00+00:00");
+        assert!(m.body.contains("High water") && !m.body.contains("evil"), "{}", m.body);
+        assert!(m.unread && m.starred);
+        assert_eq!(m.attachments[0].name, "x.csv");
+    }
+
+    #[test]
+    fn test_imap_refused_login_is_reported() {
+        let dir = tempdir().unwrap();
+        let err = imap_session(Script::new("* OK\r\nA1 NO [AUTHENTICATIONFAILED] no\r\n"), dir.path(), &account(), "x", 5).unwrap_err();
+        assert!(err.contains("AUTHENTICATIONFAILED"));
+        assert!(imap_quote("a\r\nA2 LOGOUT").is_err());
+    }
+
+    #[test]
+    fn test_smtp_message_is_complete_and_dot_stuffed() {
+        let dir = tempdir().unwrap();
+        let mut msg = draft(dir.path(), "Marit <marit@example.org>", "Getij \u{2713}", "one\r\n.two\r\n");
+        msg.cc = vec!["bob@example.org".into()];
+        msg.in_reply_to = "k1@example.org".into();
+        let mime = build_mime(dir.path(), "ada@example.org", &msg).unwrap();
+        let mut conn = Script::new("250-x\r\n250 ok\r\n235 ok\r\n250 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n250 queued\r\n221 bye\r\n");
+        smtp_submit(&mut conn, &account(), "pw", &msg, &mime).unwrap();
+        let sent = String::from_utf8(conn.get_ref().sent.clone()).unwrap();
+        assert!(sent.contains("RCPT TO:<marit@example.org>\r\nRCPT TO:<bob@example.org>\r\n"));
+        assert!(sent.contains("\r\n..two\r\n"), "{}", sent);
+        assert!(sent.contains("In-Reply-To: <k1@example.org>"));
+        assert!(sent.contains("\r\n.\r\nQUIT"));
+        // What arrives is what was written.
+        let back = entry_from_mime(dir.path(), "x", &mime).unwrap();
+        assert_eq!((back.subject.as_str(), back.cc.len(), back.attachments.len()), ("Getij \u{2713}", 1, 1));
+        assert_eq!(attachment_data(dir.path(), &back.attachments[0]).unwrap(), b"time,m\n06:12,2.4");
+    }
+
+    #[test]
+    fn test_bad_recipients_are_refused() {
+        for bad in ["", "bob", "a b@c.d", "a@b\r\nRCPT TO:<x@y.z>", "a@b,c@d"] {
+            assert!(bare_address(bad).is_err(), "{:?}", bad);
+        }
+        assert_eq!(bare_address("Bob <bob@example.org>").unwrap(), "bob@example.org");
     }
 }

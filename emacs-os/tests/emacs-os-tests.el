@@ -1,133 +1,207 @@
-;;; emacs-os-tests.el --- ERT test suite for Emacs OS -*- lexical-binding: t; -*-
+;;; emacs-os-tests.el --- Tests of the Emacs OS shell -*- lexical-binding: t; -*-
+
+;; Run with:
+;;   EMACS_OS_DAEMON_BIN=.../emacs-os-daemon \
+;;     emacs -Q --batch -l emacs-os/tests/emacs-os-tests.el -f ert-run-tests-batch-and-exit
+;;
+;; Batch mode is a terminal of 80 columns without a screen: the views are
+;; filled as in a real terminal, so their text and width can be checked.
 
 (require 'ert)
 (require 'cl-lib)
 
-(let* ((this-dir (file-name-directory (or load-file-name buffer-file-name)))
-       (repo-root (expand-file-name "../.." this-dir))
-       (eos-lisp (expand-file-name "lisp/emacs-os" repo-root)))
-  (add-to-list 'load-path eos-lisp))
+(defconst emacs-os-tests--root
+  (expand-file-name "../.." (file-name-directory (or load-file-name buffer-file-name))))
+
+(add-to-list 'load-path (expand-file-name "lisp/emacs-os" emacs-os-tests--root))
 
 (require 'emacs-os-boot)
+(require 'button)
 
-(ert-deftest emacs-os-test-c-primitives ()
-  "Verify surgical C-core primitives are compiled into this GNU Emacs binary."
-  (should (fboundp 'emacs-os-version))
-  (should (string= (emacs-os-version) "0.5.0"))
-  (should (fboundp 'emacs-os-runtime-info))
-  (let ((info (emacs-os-runtime-info)))
-    (should (equal (alist-get 'version info) "0.5.0"))))
+;; ---------------------------------------------------------------------------
+;; A workspace of its own
+;; ---------------------------------------------------------------------------
 
-(ert-deftest emacs-os-test-themes-and-night-light ()
-  "Verify all 4 themes and Night Light toggle cleanly without errors."
-  (dolist (th '(obsidian alabaster nordic high-contrast))
-    (emacs-os-apply-theme th)
-    (should (eq emacs-os-current-theme th)))
+(defmacro emacs-os-tests--with-service (&rest body)
+  "Run BODY with the service on a new, empty data directory."
+  (declare (indent 0))
+  `(let ((dir (make-temp-file "emacs-os-ert-" t)))
+     (skip-unless (emacs-os--find-daemon-binary))
+     (unwind-protect
+         (with-environment-variables (("EMACS_OS_DATA" dir))
+           (emacs-os-daemon-stop)
+           (should (emacs-os-daemon-start))
+           (should (emacs-os-daemon-ready-p))
+           ,@body)
+       (emacs-os-daemon-stop)
+       (delete-other-windows)
+       (delete-directory dir t))))
+
+(defun emacs-os-tests--file (name &optional text)
+  "Return the path of workspace file NAME, written with TEXT if given."
+  (let ((path (expand-file-name name (emacs-os-workspace-root))))
+    (when text
+      (make-directory (file-name-directory path) t)
+      (with-temp-file path (insert text)))
+    path))
+
+;; ---------------------------------------------------------------------------
+;; Without the service
+;; ---------------------------------------------------------------------------
+
+(ert-deftest emacs-os-test-version ()
+  "The C core, the runtime information and the Rust workspace agree."
+  (let ((version (with-temp-buffer
+                   (insert-file-contents (expand-file-name "emacs-os/Cargo.toml" emacs-os-tests--root))
+                   (re-search-forward "^version = \"\\([^\"]+\\)\"")
+                   (match-string 1))))
+    (should (equal (emacs-os-version) version))
+    (should (equal (alist-get 'version (emacs-os-runtime-info)) version))))
+
+(ert-deftest emacs-os-test-themes ()
+  "All themes and Night Light can be used."
+  (dolist (theme (mapcar #'car emacs-os-theme-names))
+    (emacs-os-apply-theme theme)
+    (should (eq emacs-os-current-theme theme)))
+  (emacs-os-apply-theme 'obsidian)
   (let ((before emacs-os-night-light-enabled))
     (emacs-os-toggle-night-light)
     (should (eq emacs-os-night-light-enabled (not before)))
     (emacs-os-toggle-night-light)))
 
-(ert-deftest emacs-os-test-win10-macos-keybindings ()
-  "Verify Windows 10, macOS, and DNR ergonomic bindings in default CUA profile."
+(ert-deftest emacs-os-test-shortcuts ()
+  "Every shortcut in the list of F1 runs what the list says."
   (emacs-os-apply-keymap-profile 'cua)
-  (should (eq emacs-os-keymap-profile 'cua))
+  (pcase-dolist (`(,_section . ,rows) emacs-os-shortcuts-sections)
+    (pcase-dolist (`(,key ,mac-key ,command ,text . ,_) rows)
+      (ert-info ((format "%s %s" key text))
+        (should (key-valid-p key))
+        (should (key-valid-p mac-key))
+        (when command
+          (should (commandp command))
+          (should (eq (keymap-global-lookup key) command))
+          (when (string-search "s-" mac-key)
+            (should (eq (keymap-global-lookup mac-key) command)))))))
+  (should cua-mode)
   (should delete-selection-mode)
-  (should (eq (global-key-binding (kbd "C-a")) #'mark-whole-buffer))
-  (should (eq (global-key-binding (kbd "s-a")) #'mark-whole-buffer))
-  (should (eq (global-key-binding (kbd "C-z")) #'undo))
-  (should (eq (global-key-binding (kbd "s-z")) #'undo))
-  (should (eq (global-key-binding (kbd "C-y")) #'undo-redo))
-  (should (eq (global-key-binding (kbd "C-S-z")) #'undo-redo))
-  (should (eq (global-key-binding (kbd "s-Z")) #'undo-redo))
-  (should (eq (global-key-binding (kbd "C-s")) #'save-buffer))
-  (should (eq (global-key-binding (kbd "s-s")) #'save-buffer))
-  (should (eq (global-key-binding (kbd "C-o")) #'find-file))
-  (should (eq (global-key-binding (kbd "s-o")) #'find-file))
-  (should (eq (global-key-binding (kbd "C-w")) #'emacs-os-close-current))
-  (should (eq (global-key-binding (kbd "s-w")) #'emacs-os-close-current))
-  (should (eq (global-key-binding (kbd "C-k")) #'emacs-os-palette-open))
-  (should (eq (global-key-binding (kbd "s-k")) #'emacs-os-palette-open))
-  (should (eq (global-key-binding (kbd "C-b")) #'emacs-os-sidebar-toggle))
-  (should (eq (global-key-binding (kbd "s-b")) #'emacs-os-sidebar-toggle))
-  (should (eq (global-key-binding (kbd "C-/")) #'emacs-os-editor-toggle-comment))
-  (should (eq (global-key-binding (kbd "C-l")) #'emacs-os-editor-goto-line-col))
-  (should (eq (global-key-binding (kbd "C-,")) #'emacs-os-settings-open))
-  (should (eq (global-key-binding (kbd "s-,")) #'emacs-os-settings-open))
+  ;; The other profiles give the keys back.
   (emacs-os-apply-keymap-profile 'emacs)
-  (should (eq (global-key-binding (kbd "C-a")) #'move-beginning-of-line))
-  (should (eq (global-key-binding (kbd "C-k")) #'kill-line))
+  (should (eq (keymap-global-lookup "C-a") #'move-beginning-of-line))
+  (should (eq (keymap-global-lookup "C-k") #'kill-line))
+  (should (eq (keymap-global-lookup "C-c k") #'emacs-os-palette-open))
   (emacs-os-apply-keymap-profile 'cua))
 
+(ert-deftest emacs-os-test-palette-commands ()
+  "Every entry of the palette is a command."
+  (pcase-dolist (`(,title . ,command) emacs-os-palette-commands)
+    (ert-info (title) (should (commandp command)))))
+
 (ert-deftest emacs-os-test-notifications ()
-  "Verify notifications record, unread counter, and Focus Assist."
-  (setq emacs-os-notifications nil
-        emacs-os-focus-assist nil)
-  (emacs-os-notify "TestApp" "Build Done" "All checks green" 'success)
+  "Notifications are counted until they are looked at."
+  (setq emacs-os-notifications nil emacs-os-focus-assist nil)
+  (emacs-os-notify "Test" "Done" "All is well" 'success)
   (should (= (emacs-os-unread-notification-count) 1))
   (emacs-os-notifications-open)
   (should (= (emacs-os-unread-notification-count) 0))
   (emacs-os-notifications-clear-all)
-  (should (null emacs-os-notifications)))
+  (should (null emacs-os-notifications))
+  (delete-other-windows))
 
-(ert-deftest emacs-os-test-live-daemon-rpc ()
-  "Verify live loopback authenticated JSON-RPC round-trip including DNR-parity engines."
-  (skip-unless (emacs-os--find-daemon-binary))
-  (let ((tmp (make-temp-file "emacs-os-ert-" t)))
-    (unwind-protect
-        (let ((process-environment (cons (concat "EMACS_OS_DATA=" tmp) process-environment)))
-          (emacs-os-daemon-stop)
-          (should (emacs-os-daemon-start))
-          (should (emacs-os-daemon-ready-p))
-          (let ((health (emacs-os-rpc "system.health")))
-            (should (eq (alist-get 'ok health) t)))
-          (let ((calc (emacs-os-rpc "calc.eval" '((expression . "12.5 A/dm2 to mA/cm2")))))
-            (should (< (abs (- (alist-get 'value calc) 125.0)) 1e-6)))
-          (let ((card (emacs-os-rpc "tasks.create" '((title . "ERT Task") (bucket . "Inbox")))))
-            (should (equal (alist-get 'title card) "ERT Task")))
-          ;; Tags CRUD + boolean/comparison query
-          (emacs-os-rpc "tags.add" '((files . ["README.org"]) (tags . ["boat" "year=2026"])))
-          (let ((hits (emacs-os-rpc "tags.query" '((query . "boat and year > 2020")))))
-            (should (member "README.org" (append hits nil))))
-          ;; Mail draft + search
-          (let ((d (emacs-os-rpc "mail.draft.create"
-                                 '((to . ["marit@example.org"])
-                                   (subject . "Harbour schedule")
-                                   (body . "High tide at 06:12")))))
-            (should (equal (alist-get 'folder d) "Drafts"))
-            (let ((mh (emacs-os-rpc "mail.search" '((query . "subject:harbour")))))
-              (should (>= (length mh) 1))))
-          ;; Music status
-          (let ((ms (emacs-os-rpc "music.status")))
-            (should (equal (alist-get 'state ms) "stopped")))
-          ;; Fast file find
-          (let ((ff (emacs-os-rpc "fs.find" '((query . "type:file")))))
-            (should (listp (append ff nil))))
-          ;; OAuth2 providers & accounts status (Microsoft + Google presets)
-          (let ((provs (emacs-os-rpc "auth.providers.list")))
-            (should (cl-some (lambda (p) (equal (alist-get 'provider p) "microsoft")) (append provs nil)))
-            (should (cl-some (lambda (p) (equal (alist-get 'provider p) "google")) (append provs nil))))
-          (let ((ast (emacs-os-rpc "auth.status")))
-            (should (alist-get 'active_session ast)))
-          ;; Dashboard, Accounts inline widget, Mail, Calendar & Files responsive views
-          (let ((buf (emacs-os-dashboard-render)))
-            (should (buffer-live-p buf))
-            (with-current-buffer buf
-              (should (string-match-p "Good " (buffer-string)))))
-          (should (memq (emacs-os-ui-breakpoint) '(compact standard wide)))
-          (emacs-os-accounts-open)
-          (should (get-buffer "*Emacs OS Accounts*"))
-          (with-current-buffer "*Emacs OS Accounts*"
-            (should (string-match-p "Zero host browser" (buffer-string)))
-            (should (widgetp emacs-os-auth--email-widget)))
-          (should (equal (emacs-os-auth--detect-provider "ada@gmail.com") "google"))
-          (should (equal (emacs-os-auth--detect-provider "ada@contoso.com") "microsoft"))
-          (emacs-os-calendar-open)
-          (should (get-buffer "*Emacs OS Calendar*"))
-          (emacs-os-mail-open)
-          (should (get-buffer "*Emacs OS Mail*")))
-      (emacs-os-daemon-stop)
-      (delete-directory tmp t))))
+(ert-deftest emacs-os-test-long-text-is-cut-quickly ()
+  "A cell with a very long text is short, and does not take long.
+A copied text of 32 KB once blocked the clipboard view for minutes."
+  (let ((start (float-time)))
+    (should (<= (emacs-os-ui-string-width (emacs-os-ui-truncate (make-string 1000000 ?x) 40)) 40))
+    (should (< (- (float-time) start) 1)))
+  (should (equal (emacs-os-ui-truncate "short\ntext" 40) "short text")))
+
+(ert-deftest emacs-os-test-sign-in-provider ()
+  "The provider is guessed from the address."
+  (should (equal (emacs-os-auth--detect-provider "ada@gmail.com") "google"))
+  (should (equal (emacs-os-auth--detect-provider "ada@contoso.com") "microsoft")))
+
+;; ---------------------------------------------------------------------------
+;; With the service
+;; ---------------------------------------------------------------------------
+
+(defconst emacs-os-tests--views
+  '((emacs-os-dashboard-open . "Good ") (emacs-os-files-open . "README.org") (emacs-os-files-bin-open . "Recycle Bin")
+    (emacs-os-tags-open . "boat") (emacs-os-mail-open . "Mail") (emacs-os-calendar-open . "Sea trials")
+    (emacs-os-tasks-open . "Repair") (emacs-os-notes-open . "README") (emacs-os-pdf-open . "PDF")
+    (emacs-os-office-open . "Office") (emacs-os-pictures-open . "Pictures") (emacs-os-music-open . "Music")
+    (emacs-os-browser-open . "Web apps") (emacs-os-cloud-drive-open . "Cloud Drive")
+    (emacs-os-accounts-open . "Mail address") (emacs-os-calc-open . "Calculator") (emacs-os-settings-open . "Keyboard")
+    (emacs-os-clipboard-open . "Clipboard") (emacs-os-taskman-open . "Task Manager") (emacs-os-store-open . "App Catalog")
+    (emacs-os-diagnostics-open . "Diagnostics") (emacs-os-recovery-open . "Recovery")
+    (emacs-os-shortcuts-open . "Essentials"))
+  "Commands that open a view, and a text that it must show.")
+
+(ert-deftest emacs-os-test-views ()
+  "Every view opens, shows its content, and fits into 80 columns."
+  (emacs-os-tests--with-service
+    (emacs-os-tests--file "README.org" "* Harbour\n")
+    (emacs-os-tests--file "A report with a really long name that cannot fit into any column of a list.txt" "x")
+    (emacs-os-rpc "tags.add" '((files . ["README.org"]) (tags . ["boat"])))
+    (emacs-os-rpc "tasks.create" '((title . "Repair the pier") (bucket . "Inbox")))
+    (emacs-os-rpc "calendar.create" `((title . "Sea trials") (start_iso . ,(format-time-string "%F"))))
+    (pcase-dolist (`(,command . ,text) emacs-os-tests--views)
+      (ert-info ((symbol-name command))
+        (delete-other-windows)
+        (call-interactively command)
+        (let ((shown (window-list nil 'no-mini)))
+          (should (seq-some (lambda (w) (with-current-buffer (window-buffer w)
+                                          (string-search text (buffer-string))))
+                            shown))
+          (dolist (w shown)
+            (with-current-buffer (window-buffer w)
+              (when (and truncate-lines (derived-mode-p 'emacs-os-view-mode))
+                (dolist (line (split-string (buffer-string) "\n"))
+                  (ert-info (line)
+                    (should (<= (string-width line) (window-body-width w)))))))))))))
+
+(ert-deftest emacs-os-test-buttons-of-files ()
+  "The buttons under the list act on the current file, not on themselves."
+  (emacs-os-tests--with-service
+    (emacs-os-tests--file "a.txt" "hello")
+    (emacs-os-files-open)
+    (emacs-os-ui-first-item)
+    (while (not (string-search "a.txt" (thing-at-point 'line))) (forward-line 1))
+    (emacs-os-ui--mark-item)
+    (goto-char (point-min))
+    (let ((button (next-button (point))))
+      (while (not (string-search "Open" (button-label button))) (setq button (next-button (button-start button))))
+      (goto-char (button-start button))
+      (push-button))
+    (should (equal (buffer-string) "hello"))
+    (kill-buffer)))
+
+(ert-deftest emacs-os-test-closing-a-changed-file ()
+  "Closing asks whether to save, and each answer is respected."
+  (emacs-os-tests--with-service
+    (dolist (answer '(save discard))
+      (let ((path (emacs-os-tests--file "note.txt" "old")))
+        (find-file path)
+        (erase-buffer)
+        (insert "new")
+        (cl-letf (((symbol-function 'emacs-os-ui-choose) (lambda (&rest _) answer)))
+          (should (emacs-os--kill-file)))
+        (should-not (find-buffer-visiting path))
+        (should (equal (with-temp-buffer (insert-file-contents path) (string-trim (buffer-string)))
+                       (if (eq answer 'save) "new" "old")))))))
+
+(ert-deftest emacs-os-test-service ()
+  "The parts of the service that the views do not cover."
+  (emacs-os-tests--with-service
+    (should (eq (alist-get 'ok (emacs-os-rpc "system.health")) t))
+    (should (< (abs (- (alist-get 'value (emacs-os-rpc "calc.eval" '((expression . "12.5 A/dm2 to mA/cm2")))) 125.0)) 1e-6))
+    (emacs-os-tests--file "README.org" "* Harbour\n")
+    (emacs-os-rpc "tags.add" '((files . ["README.org"]) (tags . ["boat" "year=2026"])))
+    (should (member "README.org" (append (emacs-os-rpc "tags.query" '((query . "boat and year > 2020"))) nil)))
+    (let ((draft (emacs-os-rpc "mail.draft.save" '((to . ["marit@example.org"]) (subject . "Harbour schedule") (body . "High tide")))))
+      (should (equal (alist-get 'folder draft) "Drafts")))
+    (should (emacs-os-rpc "mail.search" '((query . "subject:harbour"))))
+    (should (equal (alist-get 'state (emacs-os-rpc "music.status")) "stopped"))
+    (should-error (emacs-os-rpc "no.such.method") :type 'emacs-os-rpc-error)))
 
 (provide 'emacs-os-tests)
 ;;; emacs-os-tests.el ends here

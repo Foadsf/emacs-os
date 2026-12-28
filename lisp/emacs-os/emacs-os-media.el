@@ -1,824 +1,985 @@
-;;; emacs-os-media.el --- DNR-Parity PDF Studio, Office, Pictures, Music, Tags, Metadata & Editor -*- lexical-binding: t; -*-
+;;; emacs-os-media.el --- Tags, documents, pictures and music -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Complete digital-life media, document, and tagging suite:
-;; - Tags & File Labeling (TMSU-style SQLite tags + boolean/numeric queries)
-;; - File Metadata Inspector, Editor, Stripper & Backup Undo
-;; - PDF Reader & Page Editor (SVG high-DPI white/dark paper, search, rotate,
-;;   delete, reorder, extract, append, merge PDFs + images, undo/redo, save)
-;; - Office Viewer (Excel/ODS multi-sheet grid with live sum/avg & A1 jump,
-;;   Word DOCX & PowerPoint PPTX reader + PDF export)
-;; - Picture Viewer & Editor (folder nav, GUI image + TUI preview, crop,
-;;   resize, rotate, flip, grayscale, brightness/contrast, undo/redo, save-as)
-;; - Gapless Background Music Player (DNR-style album art + live 24-bar
-;;   equalizer + scrubber + playlist + global hotkeys)
-;; - Modern Code Editor helpers (Outline jump Alt+F1, Go to line:col Ctrl+L,
-;;   Toggle comment Ctrl+/, Expand/Shrink selection Alt+Up/Down)
+;; Tags and metadata of files, and the views for PDF, office documents,
+;; pictures and music.  Each of these starts with a list of the files it can
+;; show.  At the end, commands for the editor.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'imenu)
 (require 'emacs-os-theme)
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
 (require 'emacs-os-notifications)
+(require 'emacs-os-files)
+
+(declare-function hexl-find-file "hexl")
+
+(defconst emacs-os-media-extensions
+  '((pdf "pdf")
+    (office "xlsx" "xlsm" "xlsb" "xls" "ods" "docx" "pptx")
+    (image "png" "jpg" "jpeg" "gif" "webp" "bmp" "ico" "tif" "tiff" "qoi" "svg")
+    (music "mp3" "flac" "ogg" "wav" "m4a" "aac" "opus" "aif" "aiff")
+    (archive "zip"))
+  "File name extensions by kind.")
+
+(defun emacs-os-media--kind (rel)
+  "Return the kind of file REL, or nil."
+  (let ((ext (downcase (or (file-name-extension rel) ""))))
+    (car (seq-find (lambda (k) (member ext (cdr k))) emacs-os-media-extensions))))
+
+(defun emacs-os-open-enclave-file (rel)
+  "Open workspace file REL in the view for its kind."
+  (pcase (emacs-os-media--kind rel)
+    ('pdf (emacs-os-pdf-open rel))
+    ('office (emacs-os-office-open rel))
+    ('image (emacs-os-pictures-open rel))
+    ('music (emacs-os-music-open rel))
+    ('archive (emacs-os-archive-open rel))
+    (_ (let ((look (emacs-os-rpc-safe "fs.quicklook" `((rel_path . ,rel)))))
+         (if (not (string-prefix-p "[Binary " (or (car (alist-get 'preview_lines look)) "")))
+             (emacs-os-files-open-path rel)
+           (when (yes-or-no-p (format "There is no view for %s. Show its bytes? " (file-name-nondirectory rel)))
+             (select-window (emacs-os-ui-main-window))
+             (emacs-os-ui--close-companion (selected-window))
+             (hexl-find-file (emacs-os--enclave-abs-path rel))))))))
+
+(defun emacs-os-media--insert-library (kind open empty)
+  "Insert the list of all files of KIND; OPEN shows one.
+EMPTY is the text for an empty list."
+  (let* ((extensions (alist-get kind emacs-os-media-extensions))
+         (files (sort (mapcan (lambda (ext)
+                                (emacs-os-rpc "fs.find" `((query . ,(concat "type:file ext:" ext)) (limit . 500))))
+                              extensions)
+                      (lambda (a b) (string-greaterp (alist-get 'modified a) (alist-get 'modified b))))))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Add a file from this computer" 'folder
+                       (lambda ()
+                         (funcall open (car (emacs-os-files-import
+                                             "" (emacs-os-files--read-computer-file "Add file: " extensions)))))
+                       :primary (null files)))
+    (insert "\n")
+    (if (null files)
+        (emacs-os-ui-insert-note empty)
+      (emacs-os-ui-insert-columns
+       '(("Name" :flex 3) ("Folder" :flex 2 :from 70) ("Modified" :width 13 :from 56) ("Size" :width 9 :align right)))
+      (dolist (f files)
+        (let* ((rel (alist-get 'rel_path f)) (dir (emacs-os-files--parent rel)))
+          (emacs-os-ui-insert-row
+           `((,(alist-get 'name f) :flex 3 :icon ,(emacs-os-files--icon-for rel nil))
+             (,dir :flex 2 :from 70 :face emacs-os-muted-face)
+             (,(emacs-os-ui-when (alist-get 'modified f)) :width 13 :from 56 :face emacs-os-muted-face)
+             (,(emacs-os-files--human-size (alist-get 'size f)) :width 9 :align right :face emacs-os-muted-face))
+           :id rel :data f :action (lambda () (funcall open rel))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Tags & File Labeling (TMSU-style)
+;; Archives
 ;; ---------------------------------------------------------------------------
 
-(defun emacs-os-tags-open (&optional initial-query)
-  "Open the File Tags & Labeling Explorer."
+(defun emacs-os-archive-open (rel)
+  "Show what is in the archive REL."
+  (emacs-os-ui-drawer
+   "*Emacs OS Archive*"
+   (lambda ()
+     (let ((entries (emacs-os-rpc "archive.list" `((rel_path . ,rel))))
+           (dest (file-name-sans-extension rel)))
+       (emacs-os-ui-insert-header 'archive (file-name-nondirectory rel) (format "%d entries" (length entries)))
+       (emacs-os-ui-insert-pills
+        (emacs-os-ui-pill "Extract all" 'folder
+                          (lambda ()
+                            (when (file-exists-p (emacs-os--enclave-abs-path dest)) (user-error "%s exists already" dest))
+                            (emacs-os-rpc "archive.unzip" `((rel_path . ,rel) (dest_dir . ,dest)))
+                            (emacs-os-ui-back)
+                            (emacs-os-files-open dest))
+                          :primary t)
+        (emacs-os-ui-pill "Close" nil #'emacs-os-ui-back :key "q"))
+       (insert "\n")
+       (dolist (e (seq-take entries 500))
+         (emacs-os-ui-insert-row
+          `((,(alist-get 'name e) :flex 1 :icon ,(emacs-os-files--icon-for (alist-get 'name e) (alist-get 'is_dir e)))
+            (,(if (alist-get 'is_dir e) "" (emacs-os-files--human-size (alist-get 'size e)))
+             :width 9 :align right :face emacs-os-muted-face))))))
+   :width 56))
+
+;; ---------------------------------------------------------------------------
+;; Tags
+;; ---------------------------------------------------------------------------
+
+(defvar emacs-os-tags--query "" "Query shown in the tags view.")
+
+(defvar emacs-os-tags-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "/" #'emacs-os-tags-query-interactive)
+    (define-key map "+" #'emacs-os-tags-tag-file-interactive)
+    map)
+  "Keys of the tags view.")
+
+(defun emacs-os-tags-open (&optional query)
+  "Show the tags and the files that match QUERY."
   (interactive)
-  (let* ((tags (emacs-os-rpc-safe "tags.list"))
-         (matches (when (and initial-query (not (string-empty-p initial-query)))
-                    (emacs-os-rpc-safe "tags.query" `((query . ,initial-query)))))
-         (buf (get-buffer-create "*Emacs OS Tags*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (emacs-os-ui-setup-buffer)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'tag (emacs-os-color 'amber) 20 "#")
-                "  "
-                (propertize "Tags & Labels" 'face 'emacs-os-title-face)
-                "\n  "
-                (propertize "TMSU-style key & key=value tags with boolean and numeric queries (e.g. boat and year > 2020)\n\n  "
-                            'face 'emacs-os-muted-face))
-        (emacs-os-ui-insert-pill "Query Tags" 'search #'emacs-os-tags-query-interactive t "/")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Tag File" 'tag #'emacs-os-tags-tag-file-interactive nil "+")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Refresh" nil #'emacs-os-tags-open nil "g")
-        (insert "\n\n")
+  (setq emacs-os-tags--query (or query ""))
+  (emacs-os-ui-show "*Emacs OS Tags*" #'emacs-os-tags--render :keymap emacs-os-tags-mode-map :max-width 140))
 
-        (when (and initial-query (not (string-empty-p initial-query)))
-          (insert "  " (propertize (format "Query: %s  (%d match%s)\n\n"
-                                           initial-query (length matches)
-                                           (if (= (length matches) 1) "" "es"))
-                                   'face 'emacs-os-amber-face))
-          (if (null matches)
-              (insert "  " (propertize "No files match this tag query.\n\n" 'face 'emacs-os-muted-face))
-            (dolist (rel matches)
-              (insert "  " (emacs-os-svg-icon-string 'file (emacs-os-color 'accent) 15 "•") "  ")
-              (insert-text-button rel 'face 'emacs-os-accent-face 'follow-link t
-                                  'action (lambda (_) (emacs-os-open-enclave-file rel)))
-              (insert "\n"))
-            (insert "\n")))
-
-        (insert "  " (propertize (format "All Tags (%d)\n\n" (length tags)) 'face 'emacs-os-subtitle-face))
-        (if (null tags)
-            (insert "  " (propertize "No tags yet. Press t in Files or click [Tag File] above to label any file.\n"
-                                     'face 'emacs-os-muted-face))
-          (dolist (tg tags)
-            (let ((label (alist-get 'tag tg))
-                  (cnt (alist-get 'file_count tg)))
-              (insert "  ")
-              (insert-text-button (format " #%s (%d) " label cnt)
-                                  'face 'emacs-os-tag-chip-face
-                                  'follow-link t
-                                  'action (lambda (_) (emacs-os-tags-open label)))
-              (insert "\n"))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+(defun emacs-os-tags--render ()
+  "Fill the tags view."
+  (let ((tags (emacs-os-rpc "tags.list")) (query emacs-os-tags--query))
+    (emacs-os-ui-insert-header 'tag "Tags" "Labels on files, with values if you like: boat, year=2026")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Find by tags" 'search #'emacs-os-tags-query-interactive :primary t :key "/")
+     (emacs-os-ui-pill "Tag a file" 'tag #'emacs-os-tags-tag-file-interactive :key "+"))
+    (insert "\n")
+    (if (null tags)
+        (emacs-os-ui-insert-empty 'tag "No tags yet" "Tag a file here, or select files in Files and press t.")
+      (emacs-os-ui-insert-pills
+       (mapcar (lambda (tag)
+                 (let ((name (alist-get 'tag tag)))
+                   (emacs-os-ui-pill (format "%s  %d" name (alist-get 'file_count tag)) nil
+                                     (lambda () (emacs-os-tags-open (unless (equal name query) name)))
+                                     :primary (equal name query))))
+               tags)))
+    (unless (string-empty-p query)
+      (let ((files (emacs-os-rpc "tags.query" `((query . ,query)))))
+        (emacs-os-ui-insert-heading query (format (if (= (length files) 1) "%d file" "%d files") (length files)))
+        (insert "\n")
+        (dolist (rel files)
+          (emacs-os-ui-insert-row
+           `((,(file-name-nondirectory rel) :flex 2 :icon ,(emacs-os-files--icon-for rel nil))
+             (,(emacs-os-files--parent rel) :flex 1 :from 60 :face emacs-os-muted-face))
+           :id rel :data rel :action (lambda () (emacs-os-open-enclave-file rel))
+           :controls (list (emacs-os-ui-link "Change tags"
+                                             (lambda ()
+                                               (emacs-os-tags-tag-file-interactive (list rel))
+                                               (emacs-os-ui-refresh))))))))))
 
 (defun emacs-os-tags-query-interactive ()
-  "Run a boolean/comparison tag query."
+  "Find files by their tags."
   (interactive)
-  (let ((q (read-string "Tag query (e.g. boat and year > 2020, not draft): ")))
-    (when (not (string-empty-p (string-trim q)))
-      (emacs-os-tags-open q))))
+  (when-let* ((query (emacs-os-ui-read "Tags (boat and year > 2020, not draft): " emacs-os-tags--query)))
+    (emacs-os-tags-open query)))
 
 (defun emacs-os-tags-tag-file-interactive (&optional files)
-  "Add or remove tags on FILES (defaults to prompting for a workspace path)."
+  "Add tags to FILES or remove some; without FILES, ask for one."
   (interactive)
-  (let* ((targets (or files (list (read-string "Workspace relative file path: "))))
-         (state (emacs-os-rpc-safe "tags.get" `((files . ,(vconcat targets)))))
-         (cur (append (alist-get 'common state) (alist-get 'partial state)))
-         (prompt (format "Tags to add (space-separated, e.g. boat year=2026; current: %s): "
-                         (if cur (string-join cur ", ") "none")))
-         (raw (read-string prompt)))
-    (when (not (string-empty-p (string-trim raw)))
-      (let* ((parts (split-string raw "[ \t,]+" t))
-             (to-rem (cl-remove-if-not (lambda (s) (string-prefix-p "-" s)) parts))
-             (to-add (cl-remove-if (lambda (s) (string-prefix-p "-" s)) parts)))
-        (when to-add
-          (emacs-os-rpc "tags.add" `((files . ,(vconcat targets)) (tags . ,(vconcat to-add)))))
-        (when to-rem
-          (emacs-os-rpc "tags.remove"
-                        `((files . ,(vconcat targets))
-                          (tags . ,(vconcat (mapcar (lambda (s) (substring s 1)) to-rem))))))
-        (emacs-os-notify "Tags" "Updated labels" (format "%d file(s) updated." (length targets)) 'success)))))
+  (let* ((files (or files (list (or (emacs-os-files-pick "Tag file: ") (user-error "No file chosen")))))
+         (state (emacs-os-rpc "tags.get" `((files . ,(vconcat files)))))
+         (have (append (alist-get 'common state) (alist-get 'partial state)))
+         (known (mapcar (lambda (tag) (alist-get 'tag tag)) (emacs-os-rpc-safe "tags.list")))
+         (answer (completing-read-multiple
+                  (format "Tags, separated by commas; -tag removes one%s: "
+                          (if have (format " (now: %s)" (string-join have ", ")) ""))
+                  (append known (mapcar (lambda (tag) (concat "-" tag)) have))))
+         (words (seq-remove #'string-empty-p (mapcar #'string-trim answer)))
+         (off (mapcar (lambda (w) (substring w 1)) (seq-filter (lambda (w) (string-prefix-p "-" w)) words)))
+         (on (seq-remove (lambda (w) (string-prefix-p "-" w)) words)))
+    (when on (emacs-os-rpc "tags.add" `((files . ,(vconcat files)) (tags . ,(vconcat on)))))
+    (when off (emacs-os-rpc "tags.remove" `((files . ,(vconcat files)) (tags . ,(vconcat off)))))
+    (when (get-buffer-window "*Emacs OS Tags*") (emacs-os-ui-render "*Emacs OS Tags*"))
+    (when words (message "Changed the tags of %s." (emacs-os-files--count files)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. File Metadata Inspector, Editor, Stripper & Undo
+;; Metadata
 ;; ---------------------------------------------------------------------------
 
-(defun emacs-os-metadata-open (rel-path)
-  "Inspect, edit, strip, or undo metadata for REL-PATH."
-  (interactive "sWorkspace file path for metadata: ")
-  (let* ((rep (emacs-os-rpc "metadata.inspect" `((rel_path . ,rel-path))))
-         (fields (alist-get 'fields rep))
-         (buf (get-buffer-create "*Emacs OS Metadata*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (emacs-os-ui-setup-buffer)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'file (emacs-os-color 'amber) 20 "i")
-                "  "
-                (propertize (format "Metadata: %s" rel-path) 'face 'emacs-os-title-face)
-                "\n  "
-                (propertize (format "Format: %s  ·  Size: %s B  ·  SHA-256: %s...  ·  Backup: %s\n\n  "
-                                    (alist-get 'format rep)
-                                    (alist-get 'size_bytes rep)
-                                    (alist-get 'sha256_prefix rep)
-                                    (if (alist-get 'has_backup rep) "Available (_original)" "None"))
-                            'face 'emacs-os-muted-face))
-        (emacs-os-ui-insert-pill "Set Field" nil
-                                 (lambda ()
-                                   (let ((k (read-string "Metadata key (e.g. Author, Title, Comment): "))
-                                         (v (read-string "Value (empty to clear): ")))
-                                     (emacs-os-rpc "metadata.set" `((rel_path . ,rel-path) (key . ,k) (value . ,v)))
-                                     (emacs-os-metadata-open rel-path)))
-                                 t "e")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Strip Metadata" nil
-                                 (lambda ()
-                                   (when (yes-or-no-p (format "Strip metadata from %s (keeps _original backup)? " rel-path))
-                                     (let ((r (emacs-os-rpc "metadata.strip" `((rel_path . ,rel-path)))))
-                                       (emacs-os-notify "Metadata" "Stripped"
-                                                        (format "Removed %s item(s) safely." (alist-get 'stripped r)) 'info)
-                                       (emacs-os-metadata-open rel-path))))
-                                 nil "s")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Undo (_original)" nil
-                                 (lambda ()
-                                   (emacs-os-rpc "metadata.undo" `((rel_path . ,rel-path)))
-                                   (emacs-os-metadata-open rel-path))
-                                 nil "u")
-        (insert "\n\n")
-        (dolist (pair fields)
-          (insert "  "
-                  (propertize (format "%-24s" (format "%s" (car pair))) 'face 'emacs-os-muted-face)
-                  "  "
-                  (propertize (format "%s" (cdr pair)) 'face 'default)
-                  "\n"))
-        (goto-char (point-min))))
-    (display-buffer-in-side-window buf '((side . right) (window-width . 58)))))
+(defun emacs-os-metadata-open (rel)
+  "Show the metadata of workspace file REL."
+  (interactive (list (or (emacs-os-files-pick "Metadata of file: ") (user-error "No file chosen"))))
+  (emacs-os-ui-drawer "*Emacs OS Metadata*" (lambda () (emacs-os-metadata--render rel)) :width 58))
+
+(defun emacs-os-metadata--render (rel)
+  "Fill the drawer with the metadata of REL."
+  (let ((report (emacs-os-rpc "metadata.inspect" `((rel_path . ,rel)))) (view (current-buffer)))
+    (emacs-os-ui-insert-header 'file (file-name-nondirectory rel)
+                               (format "%s, %s" (alist-get 'format report)
+                                       (emacs-os-files--human-size (alist-get 'size_bytes report))))
+    (emacs-os-ui-insert-pills
+     (and (alist-get 'editable report)
+          (list
+           (emacs-os-ui-pill "Change a field" nil
+                             (lambda ()
+                               (let* ((key (completing-read "Field: " (append (mapcar (lambda (f) (symbol-name (car f)))
+                                                                                      (alist-get 'fields report))
+                                                                              '("Title" "Author" "Comment"))))
+                                      (value (read-string (format "%s (empty to remove it): " key)
+                                                          (let ((old (alist-get (intern key) (alist-get 'fields report))))
+                                                            (and old (format "%s" old))))))
+                                 (emacs-os-rpc "metadata.set" `((rel_path . ,rel) (key . ,key) (value . ,value)))
+                                 (emacs-os-ui-render view)))
+                             :primary t)
+           (emacs-os-ui-pill "Remove all" 'trash
+                             (lambda ()
+                               (when (yes-or-no-p (format "Remove the metadata of %s? " rel))
+                                 (let ((r (emacs-os-rpc "metadata.strip" `((rel_path . ,rel)))))
+                                   (emacs-os-ui-render view)
+                                   (message "Removed %s fields." (alist-get 'stripped r))))))))
+     (and (alist-get 'has_backup report)
+          (emacs-os-ui-pill "Undo changes" 'history
+                            (lambda ()
+                              (emacs-os-rpc "metadata.undo" `((rel_path . ,rel)))
+                              (emacs-os-ui-render view))))
+     (emacs-os-ui-pill "Close" nil #'emacs-os-ui-back :key "q"))
+    (insert "\n")
+    (if (alist-get 'fields report)
+        (emacs-os-ui-insert-fields (alist-get 'fields report))
+      (emacs-os-ui-insert-note "This file has no metadata."))
+    (insert "\n")
+    (emacs-os-ui-insert-note (format "SHA-256 starts with %s" (alist-get 'sha256_prefix report)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. PDF Studio: Reader & Page Editor
+;; PDF
 ;; ---------------------------------------------------------------------------
 
-(defvar-local emacs-os-pdf--rel nil)
-(defvar-local emacs-os-pdf--page 1)
-(defvar-local emacs-os-pdf--total 1)
-(defvar-local emacs-os-pdf--dark nil)
-(defvar-local emacs-os-pdf--zoom 1.0)
-(defvar-local emacs-os-pdf--edit-grid nil)
+(defvar emacs-os-pdf--rel nil "PDF shown, or nil for the list.")
+(defvar emacs-os-pdf--page 1)
+(defvar emacs-os-pdf--total 1)
+(defvar emacs-os-pdf--dark nil "Non-nil for light text on dark paper.")
+(defvar emacs-os-pdf--zoom 1.0 "Width of the page relative to the window.")
+(defvar emacs-os-pdf--organize nil "Non-nil to show the list of pages.")
 
 (defvar emacs-os-pdf-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "n") #'emacs-os-pdf-next-page)
-    (define-key map (kbd "<next>") #'emacs-os-pdf-next-page)
-    (define-key map (kbd "SPC") #'emacs-os-pdf-next-page)
-    (define-key map (kbd "p") #'emacs-os-pdf-prev-page)
-    (define-key map (kbd "<prior>") #'emacs-os-pdf-prev-page)
-    (define-key map (kbd "g") #'emacs-os-pdf-goto-page)
-    (define-key map (kbd "C-l") #'emacs-os-pdf-goto-page)
-    (define-key map (kbd "/") #'emacs-os-pdf-search)
-    (define-key map (kbd "<f7>") #'emacs-os-pdf-search)
-    (define-key map (kbd "<f8>") #'emacs-os-pdf-toggle-dark)
-    (define-key map (kbd "d") #'emacs-os-pdf-toggle-dark)
-    (define-key map (kbd "<f4>") #'emacs-os-pdf-toggle-editor)
-    (define-key map (kbd "e") #'emacs-os-pdf-toggle-editor)
-    (define-key map (kbd "+") #'emacs-os-pdf-zoom-in)
-    (define-key map (kbd "-") #'emacs-os-pdf-zoom-out)
-    (define-key map (kbd "r") #'emacs-os-pdf-rotate-current)
-    (define-key map (kbd "D") #'emacs-os-pdf-delete-current)
-    (define-key map (kbd "u") #'emacs-os-pdf-undo)
-    (define-key map (kbd "S") #'emacs-os-pdf-save)
+    (pcase-dolist (`(,key . ,command)
+                   '(("n" . emacs-os-pdf-next-page) ("<next>" . emacs-os-pdf-scroll-down) ("SPC" . emacs-os-pdf-scroll-down)
+                     ("<right>" . emacs-os-pdf-next-page) ("<left>" . emacs-os-pdf-prev-page)
+                     ("p" . emacs-os-pdf-prev-page) ("<prior>" . emacs-os-pdf-scroll-up)
+                     ("C-l" . emacs-os-pdf-goto-page) ("/" . emacs-os-pdf-search) ("C-f" . emacs-os-pdf-search)
+                     ("<f7>" . emacs-os-pdf-search) ("<f8>" . emacs-os-pdf-toggle-dark) ("d" . emacs-os-pdf-toggle-dark)
+                     ("<f4>" . emacs-os-pdf-toggle-editor) ("e" . emacs-os-pdf-toggle-editor)
+                     ("+" . emacs-os-pdf-zoom-in) ("=" . emacs-os-pdf-zoom-in) ("-" . emacs-os-pdf-zoom-out)
+                     ("r" . emacs-os-pdf-rotate-current) ("D" . emacs-os-pdf-delete-current)
+                     ("u" . emacs-os-pdf-undo) ("C-z" . emacs-os-pdf-undo) ("s-z" . emacs-os-pdf-undo)
+                     ("C-y" . emacs-os-pdf-redo) ("S" . emacs-os-pdf-save) ("C-s" . emacs-os-pdf-save)
+                     ("s-s" . emacs-os-pdf-save)))
+      (define-key map (kbd key) command))
     map)
-  "Keymap for Emacs OS PDF Studio.")
+  "Keys of the PDF view.")
 
-(define-derived-mode emacs-os-pdf-mode special-mode "PDF"
-  "PDF Reader & Page Editor."
-  (setq truncate-lines nil
-        cursor-type nil)
-  (emacs-os-ui-setup-buffer))
-
-(defun emacs-os-pdf-open (&optional rel-path)
-  "Open PDF Studio on REL-PATH (or pick a workspace PDF)."
+(defun emacs-os-pdf-open (&optional rel)
+  "Show PDF REL, or the list of PDFs."
   (interactive)
-  (let* ((pick (or rel-path
-                   (let* ((found (emacs-os-rpc-safe "fs.find" '((query . "ext:pdf") (limit . 50))))
-                          (paths (mapcar (lambda (x) (alist-get 'rel_path x)) found)))
-                     (if paths
-                         (completing-read "Open PDF: " paths nil nil)
-                       (read-string "Workspace PDF relative path: ")))))
-         (buf (get-buffer-create "*Emacs OS PDF*")))
-    (switch-to-buffer buf)
-    (unless (derived-mode-p 'emacs-os-pdf-mode) (emacs-os-pdf-mode))
-    (setq emacs-os-pdf--rel pick
-          emacs-os-pdf--page 1
-          emacs-os-pdf--edit-grid nil)
-    (emacs-os-pdf-render)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+  (setq emacs-os-pdf--rel rel emacs-os-pdf--page 1 emacs-os-pdf--organize nil emacs-os-pdf--zoom 1.0)
+  (emacs-os-pdf--show))
+
+(defun emacs-os-pdf--show ()
+  "Show the PDF view."
+  (emacs-os-ui-show "*Emacs OS PDF*" #'emacs-os-pdf-render :keymap emacs-os-pdf-mode-map))
+
+(defun emacs-os-pdf--redraw ()
+  "Fill the PDF view again and go to its top."
+  (emacs-os-ui-render "*Emacs OS PDF*")
+  (when (equal (buffer-name) "*Emacs OS PDF*")
+    (goto-char (point-min))
+    (set-window-start nil (point-min))
+    (set-window-vscroll nil 0 t)))
 
 (defun emacs-os-pdf-render ()
-  "Render active PDF page visually (SVG paper in GUI, clean text in TUI) or Page Editor grid."
-  (when (and emacs-os-pdf--rel (not (string-empty-p emacs-os-pdf--rel)))
-    (let* ((ins (condition-case err
-                    (emacs-os-rpc "pdf.inspect" `((rel_path . ,emacs-os-pdf--rel)))
-                  (error (list (cons 'error (error-message-string err))))))
-           (inhibit-read-only t))
-      (setq-local header-line-format nil)
-      (erase-buffer)
-      (if-let ((err (alist-get 'error ins)))
-          (insert "\n  " (propertize "PDF Studio\n\n" 'face 'emacs-os-title-face)
-                  "  " (propertize (format "Unable to open '%s': %s\n\n  " emacs-os-pdf--rel err) 'face 'emacs-os-muted-face)
-                  (progn (emacs-os-ui-insert-pill "Merge PDFs / Images" 'pdf #'emacs-os-pdf-merge-interactive t) ""))
-        (setq emacs-os-pdf--total (max 1 (or (alist-get 'page_count ins) 1))
-              emacs-os-pdf--page (min emacs-os-pdf--page emacs-os-pdf--total))
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'pdf (emacs-os-color 'amber) 20 "P")
-                "  "
-                (propertize (or (alist-get 'title ins) emacs-os-pdf--rel) 'face 'emacs-os-title-face)
-                "   "
-                (propertize (format "Page %d of %d  ·  %d%%  %s"
-                                    emacs-os-pdf--page emacs-os-pdf--total
-                                    (round (* emacs-os-pdf--zoom 100))
-                                    (if (alist-get 'dirty ins) "● Unsaved" ""))
-                            'face 'emacs-os-muted-face)
-                "\n")
-        (when (alist-get 'is_signed ins)
-          (insert "  " (propertize "Warning: Document contains a digital signature; saving changes invalidates signatures.\n"
-                                   'face 'emacs-os-warning-face)))
-        (insert "\n")
-        (if emacs-os-pdf--edit-grid
-            ;; Visual All-Pages Editor Grid
-            (progn
-              (insert "  " (propertize "Page Editor Mode (rotate, delete, reorder, extract, append, merge)\n\n"
-                                       'face 'emacs-os-amber-face))
-              (dolist (pg (alist-get 'pages ins))
-                (let ((pnum (alist-get 'page pg))
-                      (rot (alist-get 'rotation pg))
-                      (snip (alist-get 'snippet pg)))
-                  (insert (format "  Page %-3d [%3d°]  %-44s  "
-                                  pnum rot (truncate-string-to-width (or snip "(artwork)") 42 nil nil "…")))
-                  (emacs-os-ui-insert-pill "Rotate +90" nil
-                                           (lambda ()
-                                             (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "rotate") (pages . [,pnum]) (degrees . 90)))
-                                             (emacs-os-pdf-render)))
-                  (insert " ")
-                  (emacs-os-ui-insert-pill "Extract" nil
-                                           (lambda ()
-                                             (let ((dst (read-string "Save extracted page as: " (format "page-%d.pdf" pnum))))
-                                               (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "extract") (pages . [,pnum]) (dest_rel . ,dst)))
-                                               (emacs-os-notify "PDF Studio" "Extracted" dst 'success))))
-                  (insert " ")
-                  (emacs-os-ui-insert-pill "Delete" nil
-                                           (lambda ()
-                                             (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "delete") (pages . [,pnum])))
-                                             (emacs-os-pdf-render)))
-                  (insert "\n")))
-              (insert "\n  ")
-              (emacs-os-ui-insert-pill "Reorder Page" nil #'emacs-os-pdf-reorder-interactive)
-              (insert " ")
-              (emacs-os-ui-insert-pill "Append PDF" nil #'emacs-os-pdf-append-interactive)
-              (insert " ")
-              (emacs-os-ui-insert-pill "Merge PDFs/Images" nil #'emacs-os-pdf-merge-interactive)
-              (insert " ")
-              (emacs-os-ui-insert-pill "Undo" nil #'emacs-os-pdf-undo)
-              (insert " ")
-              (emacs-os-ui-insert-pill "Save PDF" nil #'emacs-os-pdf-save t)
-              (insert "\n\n"))
-          ;; Visual Page Reader Mode
-          (let ((pv (emacs-os-rpc "pdf.page"
-                                  `((rel_path . ,emacs-os-pdf--rel)
-                                    (page . ,emacs-os-pdf--page)
-                                    (dark_paper . ,(if emacs-os-pdf--dark t :false))
-                                    (zoom . ,emacs-os-pdf--zoom)))))
-            (if (and (emacs-os-svg-available-p) (file-readable-p (alist-get 'render_path pv)))
-                (progn
-                  (insert "     ")
-                  (insert-image (create-image (alist-get 'render_path pv) 'svg nil :ascent 'center))
-                  (insert "\n\n"))
-              (insert (propertize (or (alist-get 'text pv) "(No extractable text)") 'face 'default) "\n\n"))))
-        ;; DNR-style bottom keycap bar
-        (emacs-os-ui-insert-keycap-bar
-         `(("p" "Prev" ,#'emacs-os-pdf-prev-page)
-           ("n" "Next" ,#'emacs-os-pdf-next-page)
-           ("Ctrl+L" "Go to" ,#'emacs-os-pdf-goto-page)
-           ("F4" ,(if emacs-os-pdf--edit-grid "View Page" "Edit Pages") ,#'emacs-os-pdf-toggle-editor)
-           ("F7" "Find" ,#'emacs-os-pdf-search)
-           ("F8" ,(if emacs-os-pdf--dark "White Paper" "Dark Paper") ,#'emacs-os-pdf-toggle-dark)
-           ("S" "Save" ,#'emacs-os-pdf-save)))
-        (goto-char (point-min))))))
+  "Fill the PDF view."
+  (if (null emacs-os-pdf--rel)
+      (progn
+        (emacs-os-ui-insert-header 'pdf "PDF" "Read PDFs; rotate, reorder, extract and merge their pages")
+        (emacs-os-media--insert-library 'pdf #'emacs-os-pdf-open "There are no PDF files in the workspace yet."))
+    (let* ((rel emacs-os-pdf--rel)
+           (info (emacs-os-rpc "pdf.inspect" `((rel_path . ,rel))))
+           (total (max 1 (or (alist-get 'page_count info) 1))))
+      (setq emacs-os-pdf--total total
+            emacs-os-pdf--page (max 1 (min emacs-os-pdf--page total)))
+      (emacs-os-ui-insert-header
+       'pdf (file-name-nondirectory rel)
+       (concat (format "Page %d of %d" emacs-os-pdf--page total)
+               (if (alist-get 'dirty info) ", changes not saved" "")))
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "All PDFs" nil (lambda () (emacs-os-pdf-open)))
+       (unless emacs-os-pdf--organize
+         (list (emacs-os-ui-pill "Previous" nil #'emacs-os-pdf-prev-page :key "p")
+               (emacs-os-ui-pill "Next" nil #'emacs-os-pdf-next-page :key "n")
+               (emacs-os-ui-pill "Go to" nil #'emacs-os-pdf-goto-page)
+               (emacs-os-ui-pill "Find" 'search #'emacs-os-pdf-search :key "/")
+               (and (display-graphic-p)
+                    (list (emacs-os-ui-pill "−" nil #'emacs-os-pdf-zoom-out)
+                          (emacs-os-ui-pill "+" nil #'emacs-os-pdf-zoom-in)
+                          (emacs-os-ui-pill "Dark paper" nil #'emacs-os-pdf-toggle-dark :primary emacs-os-pdf--dark)))))
+       (emacs-os-ui-pill (if emacs-os-pdf--organize "Read" "Pages") nil #'emacs-os-pdf-toggle-editor :key "F4")
+       (and (alist-get 'can_undo info) (emacs-os-ui-pill "Undo" 'history #'emacs-os-pdf-undo :key "u"))
+       (and (alist-get 'dirty info) (emacs-os-ui-pill "Save" nil #'emacs-os-pdf-save :primary t :key "Ctrl+S")))
+      (insert "\n")
+      (when (alist-get 'is_signed info)
+        (emacs-os-ui-insert-note "This document is signed. Saving changes makes the signature invalid." 'emacs-os-warning-face)
+        (insert "\n"))
+      (if emacs-os-pdf--organize
+          (emacs-os-pdf--render-pages info)
+        (emacs-os-pdf--render-page)))))
 
-(defun emacs-os-pdf-next-page () (interactive) (setq emacs-os-pdf--page (min emacs-os-pdf--total (1+ emacs-os-pdf--page))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-prev-page () (interactive) (setq emacs-os-pdf--page (max 1 (1- emacs-os-pdf--page))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-goto-page (n) (interactive "nGo to page: ") (setq emacs-os-pdf--page (max 1 (min emacs-os-pdf--total n))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-toggle-dark () (interactive) (setq emacs-os-pdf--dark (not emacs-os-pdf--dark)) (emacs-os-pdf-render))
-(defun emacs-os-pdf-toggle-editor () (interactive) (setq emacs-os-pdf--edit-grid (not emacs-os-pdf--edit-grid)) (emacs-os-pdf-render))
-(defun emacs-os-pdf-zoom-in () (interactive) (setq emacs-os-pdf--zoom (min 1.8 (+ emacs-os-pdf--zoom 0.15))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-zoom-out () (interactive) (setq emacs-os-pdf--zoom (max 0.6 (- emacs-os-pdf--zoom 0.15))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-rotate-current () (interactive) (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "rotate") (pages . [,emacs-os-pdf--page]) (degrees . 90))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-delete-current () (interactive) (when (yes-or-no-p (format "Delete page %d? " emacs-os-pdf--page)) (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "delete") (pages . [,emacs-os-pdf--page]))) (emacs-os-pdf-render)))
-(defun emacs-os-pdf-undo () (interactive) (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "undo"))) (emacs-os-pdf-render))
-(defun emacs-os-pdf-save () (interactive) (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "save"))) (emacs-os-notify "PDF Studio" "Saved" emacs-os-pdf--rel 'success) (emacs-os-pdf-render))
+(defun emacs-os-pdf--render-page ()
+  "Insert the current page."
+  (let* ((window (emacs-os-ui--window))
+         (width (round (* emacs-os-pdf--zoom
+                          (min (- (window-body-width window t) 8) (emacs-os-ui-px 900)))))
+         (page (emacs-os-rpc "pdf.page" `((rel_path . ,emacs-os-pdf--rel) (page . ,emacs-os-pdf--page)
+                                          (dark_paper . ,(if emacs-os-pdf--dark t :false))
+                                          (width_px . ,(if (display-graphic-p) width 0)))))
+         (file (alist-get 'render_path page)))
+    (cond
+     ((and (display-graphic-p) (equal (alist-get 'render_kind page) "png") (file-readable-p file))
+      (insert-image (create-image file 'png nil :scale 1 :width width) (or (alist-get 'text page) " "))
+      (insert "\n"))
+     (t
+      (when (display-graphic-p)
+        (emacs-os-ui-insert-note "This page cannot be drawn; here is its text.")
+        (insert "\n"))
+      (insert (let ((text (string-trim-right (or (alist-get 'text page) ""))))
+                (if (string-empty-p text) "(This page has no text.)" text))
+              "\n")))))
 
-(defun emacs-os-pdf-reorder-interactive (from to)
-  (interactive "nMove page number: \nnTo position: ")
-  (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "move") (from . ,from) (to . ,to)))
-  (emacs-os-pdf-render))
+(defun emacs-os-pdf--render-pages (info)
+  "Insert the list of the pages in INFO, with what can be done to them."
+  (emacs-os-ui-insert-pills
+   (emacs-os-ui-pill "Append another PDF" nil #'emacs-os-pdf-append-interactive)
+   (emacs-os-ui-pill "Merge files" 'pdf #'emacs-os-pdf-merge-interactive))
+  (insert "\n")
+  (dolist (page (alist-get 'pages info))
+    (let ((n (alist-get 'page page)) (rotation (or (alist-get 'rotation page) 0)))
+      (emacs-os-ui-insert-row
+       `((,(format "Page %d" n) :width 9 :face (:weight semi-bold))
+         (,(if (= rotation 0) "" (format "%d°" rotation)) :width 5 :face emacs-os-muted-face)
+         (,(or (alist-get 'snippet page) "") :flex 1 :from 90 :face emacs-os-muted-face))
+       :id n :data page
+       :action (lambda () (setq emacs-os-pdf--page n emacs-os-pdf--organize nil) (emacs-os-pdf--redraw))
+       :controls
+       (list (emacs-os-ui-link "Rotate" (lambda () (emacs-os-pdf--edit "rotate" `(pages . [,n]) '(degrees . 90))))
+             (and (> n 1) (emacs-os-ui-link "Up" (lambda () (emacs-os-pdf--edit "move" `(from . ,n) `(to . ,(1- n))))))
+             (and (< n emacs-os-pdf--total)
+                  (emacs-os-ui-link "Down" (lambda () (emacs-os-pdf--edit "move" `(from . ,n) `(to . ,(1+ n))))))
+             (emacs-os-ui-link "Extract"
+                               (lambda ()
+                                 (when-let* ((name (emacs-os-ui-read "Save the page as: " (format "%s-page-%d.pdf" (file-name-sans-extension emacs-os-pdf--rel) n))))
+                                   (emacs-os-pdf--edit "extract" `(pages . [,n]) `(dest_rel . ,name))
+                                   (message "Saved %s." name))))
+             (and (> emacs-os-pdf--total 1)
+                  (emacs-os-ui-link "Delete" (lambda () (emacs-os-pdf--edit "delete" `(pages . [,n]))) :danger t)))))))
 
-(defun emacs-os-pdf-append-interactive (other)
-  (interactive "sWorkspace PDF to append: ")
-  (emacs-os-rpc "pdf.edit" `((rel_path . ,emacs-os-pdf--rel) (op . "append") (other_rel . ,other)))
-  (emacs-os-pdf-render))
+(defun emacs-os-pdf--edit (op &rest arguments)
+  "Do OP with ARGUMENTS to the PDF and show the result."
+  (emacs-os-rpc "pdf.edit" `((rel_path . ,(or emacs-os-pdf--rel (user-error "Open a PDF first"))) (op . ,op) ,@arguments))
+  (emacs-os-ui-render "*Emacs OS PDF*"))
+
+(defun emacs-os-pdf--go (page)
+  "Show PAGE."
+  (if (<= 1 page emacs-os-pdf--total)
+      (progn (setq emacs-os-pdf--page page) (emacs-os-pdf--redraw))
+    (message (if (< page 1) "This is the first page." "This is the last page."))))
+
+(defun emacs-os-pdf-next-page () "Show the next page." (interactive) (emacs-os-pdf--go (1+ emacs-os-pdf--page)))
+(defun emacs-os-pdf-prev-page () "Show the page before." (interactive) (emacs-os-pdf--go (1- emacs-os-pdf--page)))
+(defun emacs-os-pdf-goto-page (n) "Show page N." (interactive "nGo to page: ") (emacs-os-pdf--go n))
+
+(defun emacs-os-pdf-scroll-down ()
+  "Scroll on, and at the end of the page go to the next one."
+  (interactive)
+  (condition-case nil
+      (if (pos-visible-in-window-p (point-max)) (emacs-os-pdf-next-page)
+        (let ((before (list (window-start) (window-vscroll nil t))))
+          (scroll-up)
+          (when (equal before (list (window-start) (window-vscroll nil t))) (emacs-os-pdf-next-page))))
+    (end-of-buffer (emacs-os-pdf-next-page))))
+
+(defun emacs-os-pdf-scroll-up ()
+  "Scroll back, and at the start of the page go to the one before."
+  (interactive)
+  (condition-case nil
+      (if (and (= (window-start) (point-min)) (= (window-vscroll nil t) 0)) (emacs-os-pdf-prev-page) (scroll-down))
+    (beginning-of-buffer (emacs-os-pdf-prev-page))))
+
+(defun emacs-os-pdf-toggle-dark ()
+  "Switch between white and dark paper."
+  (interactive)
+  (setq emacs-os-pdf--dark (not emacs-os-pdf--dark))
+  (emacs-os-ui-render "*Emacs OS PDF*"))
+
+(defun emacs-os-pdf-toggle-editor ()
+  "Switch between reading and the list of pages."
+  (interactive)
+  (unless emacs-os-pdf--rel (user-error "Open a PDF first"))
+  (setq emacs-os-pdf--organize (not emacs-os-pdf--organize))
+  (emacs-os-pdf--redraw))
+
+(defun emacs-os-pdf-zoom-in ()
+  "Show the page larger."
+  (interactive)
+  (setq emacs-os-pdf--zoom (min 2.5 (+ emacs-os-pdf--zoom 0.15)))
+  (emacs-os-ui-render "*Emacs OS PDF*"))
+
+(defun emacs-os-pdf-zoom-out ()
+  "Show the page smaller."
+  (interactive)
+  (setq emacs-os-pdf--zoom (max 0.4 (- emacs-os-pdf--zoom 0.15)))
+  (emacs-os-ui-render "*Emacs OS PDF*"))
+
+(defun emacs-os-pdf-rotate-current ()
+  "Rotate this page to the right."
+  (interactive)
+  (emacs-os-pdf--edit "rotate" `(pages . [,emacs-os-pdf--page]) '(degrees . 90)))
+
+(defun emacs-os-pdf-delete-current ()
+  "Delete this page."
+  (interactive)
+  (when (yes-or-no-p (format "Delete page %d? " emacs-os-pdf--page))
+    (emacs-os-pdf--edit "delete" `(pages . [,emacs-os-pdf--page]))))
+
+(defun emacs-os-pdf-undo () "Undo the last change of the PDF." (interactive) (emacs-os-pdf--edit "undo"))
+(defun emacs-os-pdf-redo () "Redo the change of the PDF that was undone." (interactive) (emacs-os-pdf--edit "redo"))
+
+(defun emacs-os-pdf-save ()
+  "Save the changes of the PDF."
+  (interactive)
+  (emacs-os-pdf--edit "save")
+  (message "Saved %s." emacs-os-pdf--rel))
+
+(defun emacs-os-pdf-append-interactive ()
+  "Add the pages of another PDF at the end."
+  (interactive)
+  (when-let* ((other (emacs-os-files-pick "Append PDF: " '("pdf"))))
+    (emacs-os-pdf--edit "append" `(other_rel . ,other))))
 
 (defun emacs-os-pdf-merge-interactive ()
+  "Merge PDF files and pictures into a new PDF."
   (interactive)
-  (let* ((raw (read-string "Comma-separated PDF/PNG/JPEG paths to merge: "))
-         (srcs (mapcar #'string-trim (split-string raw "," t)))
-         (dst (read-string "Output merged PDF path: " "merged.pdf"))
-         (res (emacs-os-rpc "pdf.merge" `((sources . ,(vconcat srcs)) (dest_rel . ,dst)))))
-    (emacs-os-notify "PDF Studio" "Merged PDF Created"
-                     (format "%s (%s pages)" dst (alist-get 'pages res)) 'success)
-    (emacs-os-pdf-open dst)))
+  (let* ((extensions '("pdf" "png" "jpg" "jpeg"))
+         (files (sort (emacs-os-files-find-by-extension extensions) #'string-lessp)) (chosen nil) (more t))
+    (unless files (user-error "There are no PDF files or pictures in the workspace"))
+    (while more
+      (let ((next (emacs-os-ui-choose
+                   (if chosen (format "%d chosen; next: " (length chosen)) "First file: ")
+                   (append (and chosen '(("Done" . done))) (seq-difference files chosen)))))
+        (if (or (null next) (eq next 'done)) (setq more nil) (push next chosen))
+        (when (length= chosen (length files)) (setq more nil))))
+    (when chosen
+      (let ((dest (or (emacs-os-ui-read "Save as: " "merged.pdf") (user-error "No name given"))))
+        (emacs-os-rpc "pdf.merge" `((sources . ,(vconcat (reverse chosen))) (dest_rel . ,dest)))
+        (emacs-os-pdf-open dest)))))
 
 (defun emacs-os-pdf-search (query)
-  (interactive "sFind in PDF: ")
-  (let ((hits (emacs-os-rpc-safe "pdf.search" `((rel_path . ,emacs-os-pdf--rel) (query . ,query)))))
+  "Find QUERY in the PDF."
+  (interactive "sFind in this PDF: ")
+  (let ((hits (emacs-os-rpc "pdf.search" `((rel_path . ,(or emacs-os-pdf--rel (user-error "Open a PDF first"))) (query . ,query)))))
     (if (null hits)
-        (message "No matches for '%s'." query)
-      (let* ((choices (mapcar (lambda (h) (cons (format "Page %d: %s" (alist-get 'page h) (alist-get 'snippet h)) (alist-get 'page h))) hits))
-             (pick (completing-read "Matches: " (mapcar #'car choices) nil t)))
-        (when-let ((p (cdr (assoc pick choices))))
-          (setq emacs-os-pdf--page p)
-          (emacs-os-pdf-render))))))
+        (message "%s is not in this PDF." query)
+      (when-let* ((page (emacs-os-ui-choose
+                         (format "Found %d: " (length hits))
+                         (mapcar (lambda (h) (cons (format "Page %d: %s" (alist-get 'page h) (alist-get 'snippet h)) (alist-get 'page h)))
+                                 hits))))
+        (setq emacs-os-pdf--organize nil)
+        (emacs-os-pdf--go page)))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Office Reader (Excel/ODS Grid + Word DOCX + PowerPoint PPTX + PDF Export)
+;; Office documents
 ;; ---------------------------------------------------------------------------
 
-(defun emacs-os-office-open (&optional rel-path sheet)
-  "Open Word, Excel, or PowerPoint file REL-PATH without Office installed."
+(defvar emacs-os-office--rel nil "Document shown, or nil for the list.")
+(defvar emacs-os-office--sheet nil "Sheet shown.")
+(defvar emacs-os-office--row 0 "First row shown.")
+(defvar emacs-os-office--column 0 "First column shown.")
+
+(defvar emacs-os-office-mode-map
+  (let ((map (make-sparse-keymap)))
+    (pcase-dolist (`(,key . ,command)
+                   '(("/" . emacs-os-office-search) ("C-f" . emacs-os-office-search) ("C-l" . emacs-os-office-goto)
+                     ("<next>" . emacs-os-office-page-down) ("<prior>" . emacs-os-office-page-up)))
+      (define-key map (kbd key) command))
+    map)
+  "Keys of the office view.")
+
+(defun emacs-os-office-open (&optional rel sheet)
+  "Show SHEET of document REL, or the list of documents."
   (interactive)
-  (let* ((pick (or rel-path
-                   (let* ((found (emacs-os-rpc-safe "fs.find" '((query . "") (limit . 200))))
-                          (paths (cl-remove-if-not
-                                  (lambda (p) (string-match-p "\\.\\(xlsx\\|xlsb\\|xls\\|ods\\|docx\\|pptx\\)$" (downcase p)))
-                                  (mapcar (lambda (x) (alist-get 'rel_path x)) found))))
-                     (if paths
-                         (completing-read "Open Office file: " paths nil nil)
-                       (read-string "Workspace Office file path (.xlsx/.docx/.pptx): ")))))
-         (ext (downcase (or (file-name-extension pick) "")))
-         (buf (get-buffer-create "*Emacs OS Office*")))
-    (switch-to-buffer buf)
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (emacs-os-ui-setup-buffer)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'office (emacs-os-color 'teal) 20 "X")
-                "  "
-                (propertize (format "Office: %s" pick) 'face 'emacs-os-title-face)
-                "\n\n")
-        (cond
-         ((member ext '("xlsx" "xlsm" "xlsb" "xls" "ods"))
-          (let ((view (emacs-os-rpc "office.excel.inspect"
-                                    `((rel_path . ,pick)
-                                      ,@(when sheet `((sheet . ,sheet)))))))
-            ;; Sheet tabs
-            (insert "  ")
-            (dolist (sh (alist-get 'sheets view))
-              (let ((sname (alist-get 'name sh)))
-                (emacs-os-ui-insert-pill (format "%s (%dx%d)" sname (alist-get 'rows sh) (alist-get 'cols sh))
-                                         nil
-                                         (lambda () (emacs-os-office-open pick sname))
-                                         (equal sname (alist-get 'sheet view)))
-                (insert " ")))
-            (insert "\n  "
-                    (propertize (format "Sheet: %s  ·  Numeric cells: %s  ·  Sum: %.4g%s\n\n"
-                                        (alist-get 'sheet view)
-                                        (alist-get 'range_count view)
-                                        (or (alist-get 'range_sum view) 0.0)
-                                        (if-let ((avg (alist-get 'range_avg view))) (format "  ·  Avg: %.4g" avg) ""))
-                                'face 'emacs-os-amber-face))
-            ;; Monospace aligned grid
-            (let ((hdrs (alist-get 'headers view)))
-              (insert (propertize (concat "  Row  │ " (mapconcat (lambda (h) (format "%-14s" h)) hdrs " │ ") "\n")
-                                  'face '(fixed-pitch emacs-os-muted-face)))
-              (insert (propertize (concat "  ─────┼─" (mapconcat (lambda (_) "──────────────") hdrs "─┼─") "\n")
-                                  'face '(fixed-pitch emacs-os-card-border-face)))
-              (dolist (row (alist-get 'rows view))
-                (let ((rnum (or (alist-get 'row (car row)) 0)))
-                  (insert (propertize (format "  %4d │ " rnum) 'face '(fixed-pitch emacs-os-muted-face)))
-                  (insert (propertize (mapconcat (lambda (c)
-                                                   (format "%-14s" (truncate-string-to-width (or (alist-get 'display c) "") 13 nil nil "…")))
-                                                 row " │ ")
-                                      'face 'fixed-pitch))
-                  (insert "\n"))))))
-         (t
-          (let ((doc (emacs-os-rpc "office.doc.inspect" `((rel_path . ,pick)))))
-            (insert "  ")
-            (emacs-os-ui-insert-pill "Export as PDF" 'pdf
-                                     (lambda ()
-                                       (let* ((dst (concat (file-name-sans-extension pick) ".pdf"))
-                                              (r (emacs-os-rpc "office.doc.export_pdf" `((rel_path . ,pick) (dest_rel . ,dst)))))
-                                         (emacs-os-notify "Office" "Exported PDF"
-                                                          (format "%s (%s pages)" dst (alist-get 'pages r)) 'success)
-                                         (emacs-os-pdf-open dst)))
-                                     t)
-            (insert "\n\n")
-            (dolist (pg (alist-get 'pages doc))
-              (insert "  " (propertize (format "%s %d: %s\n"
-                                               (if (equal (alist-get 'kind doc) "pptx") "Slide" "Page")
-                                               (alist-get 'index pg)
-                                               (alist-get 'heading pg))
-                                       'face 'emacs-os-subtitle-face))
-              (dolist (ln (alist-get 'lines pg))
-                (insert "    " ln "\n"))
-              (insert "\n")))))
-        (goto-char (point-min))))
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+  (setq emacs-os-office--rel rel emacs-os-office--sheet sheet emacs-os-office--row 0 emacs-os-office--column 0)
+  (emacs-os-ui-show "*Emacs OS Office*" #'emacs-os-office--render :keymap emacs-os-office-mode-map))
 
-;; ---------------------------------------------------------------------------
-;; 5. Picture Viewer & Editor
-;; ---------------------------------------------------------------------------
+(defun emacs-os-office--spreadsheet-p ()
+  "Return non-nil if the document is a spreadsheet."
+  (and emacs-os-office--rel
+       (member (downcase (or (file-name-extension emacs-os-office--rel) "")) '("xlsx" "xlsm" "xlsb" "xls" "ods"))))
 
-(defvar-local emacs-os-pic--rel nil)
-(defvar-local emacs-os-pic--siblings nil)
-(defvar-local emacs-os-pic--idx 0)
+(defun emacs-os-office--render ()
+  "Fill the office view."
+  (cond
+   ((null emacs-os-office--rel)
+    (emacs-os-ui-insert-header 'office "Office" "Read Word, Excel and PowerPoint documents")
+    (emacs-os-media--insert-library 'office #'emacs-os-office-open "There are no office documents in the workspace yet."))
+   ((emacs-os-office--spreadsheet-p) (emacs-os-office--render-sheet))
+   (t (emacs-os-office--render-document))))
 
-(defun emacs-os-pictures-open (&optional rel-path)
-  "Open Picture Viewer & Editor on REL-PATH."
+(defun emacs-os-office--render-document ()
+  "Insert a text document or presentation."
+  (let* ((rel emacs-os-office--rel)
+         (doc (emacs-os-rpc "office.doc.inspect" `((rel_path . ,rel))))
+         (slides (equal (alist-get 'kind doc) "pptx")) (pages (alist-get 'pages doc)))
+    (emacs-os-ui-insert-header 'office (file-name-nondirectory rel)
+                               (if slides (format "%d slides, text only" (length pages)) "Text only"))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "All documents" nil (lambda () (emacs-os-office-open)))
+     (emacs-os-ui-pill "Save text as PDF" 'pdf
+                       (lambda ()
+                         (when-let* ((dest (emacs-os-ui-read "Save as: " (concat (file-name-sans-extension rel) ".pdf"))))
+                           (emacs-os-rpc "office.doc.export_pdf" `((rel_path . ,rel) (dest_rel . ,dest)))
+                           (emacs-os-pdf-open dest)))))
+    (dolist (page pages)
+      (emacs-os-ui-insert-heading (let ((heading (or (alist-get 'heading page) "")))
+                                    (if slides (format "%d. %s" (alist-get 'index page) heading) heading)))
+      (dolist (line (alist-get 'lines page)) (insert line "\n")))))
+
+(defun emacs-os-office--render-sheet ()
+  "Insert a part of a sheet."
+  (let* ((rel emacs-os-office--rel) (width (1- (emacs-os-ui-window-width)))
+         (columns (max 1 (floor (/ (- width 6) 15.0))))
+         (rows (max 12 (- (window-body-height (emacs-os-ui--window)) 14)))
+         (view (emacs-os-rpc "office.excel.inspect"
+                             `((rel_path . ,rel) (start_row . ,emacs-os-office--row) (start_col . ,emacs-os-office--column)
+                               (max_rows . ,rows) (max_cols . ,columns)
+                               ,@(and emacs-os-office--sheet `((sheet . ,emacs-os-office--sheet))))))
+         (sheet (alist-get 'sheet view))
+         (info (seq-find (lambda (s) (equal (alist-get 'name s) sheet)) (alist-get 'sheets view)))
+         (count (or (alist-get 'range_count view) 0)))
+    (emacs-os-ui-insert-header
+     'office (file-name-nondirectory rel)
+     (concat (format "%s, %d rows, %d columns" sheet (or (alist-get 'rows info) 0) (or (alist-get 'cols info) 0))
+             (if (> count 0) (format ".  Shown here: sum %.6g, average %.6g" (alist-get 'range_sum view) (or (alist-get 'range_avg view) 0)) "")))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "All documents" nil (lambda () (emacs-os-office-open)))
+     (emacs-os-ui-pill "Find" 'search #'emacs-os-office-search :key "/")
+     (emacs-os-ui-pill "Go to cell" nil #'emacs-os-office-goto)
+     (and (> emacs-os-office--row 0) (emacs-os-ui-pill "Up" nil #'emacs-os-office-page-up))
+     (and (< (+ emacs-os-office--row rows) (or (alist-get 'rows info) 0)) (emacs-os-ui-pill "Down" nil #'emacs-os-office-page-down))
+     (and (> emacs-os-office--column 0)
+          (emacs-os-ui-pill "Left" nil (lambda () (emacs-os-office--move emacs-os-office--row (- emacs-os-office--column columns)))))
+     (and (< (+ emacs-os-office--column columns) (or (alist-get 'cols info) 0))
+          (emacs-os-ui-pill "Right" nil (lambda () (emacs-os-office--move emacs-os-office--row (+ emacs-os-office--column columns))))))
+    (when (length> (alist-get 'sheets view) 1)
+      (insert "\n")
+      (emacs-os-ui-insert-pills
+       (mapcar (lambda (s)
+                 (let ((name (alist-get 'name s)))
+                   (emacs-os-ui-pill name nil (lambda () (emacs-os-office-open rel name)) :primary (equal name sheet))))
+               (alist-get 'sheets view))))
+    (insert "\n")
+    (emacs-os-ui-insert-columns
+     (cons '("" :width 4) (mapcar (lambda (h) (list h :width 13)) (alist-get 'headers view))))
+    (dolist (row (alist-get 'rows view))
+      (emacs-os-ui-insert-row
+       (cons (list (format "%s" (or (alist-get 'row (car row)) "")) :width 4 :face 'emacs-os-muted-face)
+             (mapcar (lambda (cell)
+                       (list (or (alist-get 'display cell) "") :width 13 :align (and (alist-get 'numeric cell) 'right)))
+                     row))
+       :data row))))
+
+(defun emacs-os-office--move (row column)
+  "Show the sheet from ROW and COLUMN on."
+  (setq emacs-os-office--row (max 0 row) emacs-os-office--column (max 0 column))
+  (emacs-os-ui-render "*Emacs OS Office*"))
+
+(defun emacs-os-office-page-down ()
+  "Scroll on."
   (interactive)
-  (let* ((pick (or rel-path
-                   (let* ((found (emacs-os-rpc-safe "fs.find" '((query . "") (limit . 200))))
-                          (paths (cl-remove-if-not
-                                  (lambda (p) (string-match-p "\\.\\(png\\|jpe?g\\|gif\\|webp\\|bmp\\|ico\\|tiff?\\|qoi\\|svg\\)$" (downcase p)))
-                                  (mapcar (lambda (x) (alist-get 'rel_path x)) found))))
-                     (if paths
-                         (completing-read "Open Picture: " paths nil nil)
-                       (read-string "Workspace image relative path: ")))))
-         (buf (get-buffer-create "*Emacs OS Pictures*")))
-    (switch-to-buffer buf)
-    (special-mode)
-    (setq-local cursor-type nil)
-    (emacs-os-ui-setup-buffer)
-    (setq emacs-os-pic--rel pick)
-    (emacs-os-pictures-render)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+  (if (emacs-os-office--spreadsheet-p)
+      (emacs-os-office--move (+ emacs-os-office--row (max 12 (- (window-body-height) 14))) emacs-os-office--column)
+    (scroll-up-command)))
+
+(defun emacs-os-office-page-up ()
+  "Scroll back."
+  (interactive)
+  (if (emacs-os-office--spreadsheet-p)
+      (emacs-os-office--move (- emacs-os-office--row (max 12 (- (window-body-height) 14))) emacs-os-office--column)
+    (scroll-down-command)))
+
+(defun emacs-os-office--parse-cell (cell)
+  "Return the (ROW . COLUMN) of CELL, like B12, counted from 0."
+  (unless (string-match "\\`\\s-*\\([A-Za-z]\\{1,3\\}\\)\\([0-9]+\\)\\s-*\\'" cell)
+    (user-error "Write the cell like B12"))
+  (let ((column 0) (row (string-to-number (match-string 2 cell))))
+    (seq-doseq (c (upcase (match-string 1 cell))) (setq column (+ (* 26 column) (- c 64))))
+    (cons (max 0 (1- row)) (1- column))))
+
+(defun emacs-os-office-goto (cell)
+  "Show CELL."
+  (interactive "sGo to cell (like B12): ")
+  (unless (emacs-os-office--spreadsheet-p) (user-error "Open a spreadsheet first"))
+  (pcase-let ((`(,row . ,column) (emacs-os-office--parse-cell cell)))
+    (emacs-os-office--move row column)))
+
+(defun emacs-os-office-search (query)
+  "Find QUERY in the document."
+  (interactive "sFind: ")
+  (if (not (emacs-os-office--spreadsheet-p))
+      (let ((place (save-excursion (goto-char (point-min)) (search-forward query nil t))))
+        (if place (goto-char place) (message "%s is not here." query)))
+    (let ((hits (emacs-os-rpc "office.excel.search" `((rel_path . ,emacs-os-office--rel) (query . ,query)))))
+      (if (null hits)
+          (message "%s is not in this document." query)
+        (when-let* ((hit (emacs-os-ui-choose
+                          (format "Found %d: " (length hits))
+                          (mapcar (lambda (h) (cons (format "%s %s: %s" (alist-get 'sheet h) (alist-get 'a1 h) (alist-get 'value h)) h)) hits))))
+          (setq emacs-os-office--sheet (alist-get 'sheet hit))
+          (emacs-os-office-goto (alist-get 'a1 hit)))))))
+
+;; ---------------------------------------------------------------------------
+;; Pictures
+;; ---------------------------------------------------------------------------
+
+(defvar emacs-os-pic--rel nil "Picture shown, or nil for the list.")
+(defvar emacs-os-pic--info nil "What is known about it.")
+
+(defvar emacs-os-pictures-mode-map
+  (let ((map (make-sparse-keymap)))
+    (pcase-dolist (`(,key . ,command)
+                   '(("n" . emacs-os-pictures-next) ("<right>" . emacs-os-pictures-next) ("SPC" . emacs-os-pictures-next)
+                     ("p" . emacs-os-pictures-previous) ("<left>" . emacs-os-pictures-previous)
+                     ("r" . emacs-os-pictures-rotate) ("u" . emacs-os-pictures-undo) ("C-z" . emacs-os-pictures-undo)
+                     ("s-z" . emacs-os-pictures-undo) ("C-s" . emacs-os-pictures-save) ("s-s" . emacs-os-pictures-save)))
+      (define-key map (kbd key) command))
+    map)
+  "Keys of the picture view.")
+
+(defun emacs-os-pictures-open (&optional rel)
+  "Show picture REL, or the list of pictures."
+  (interactive)
+  (setq emacs-os-pic--rel rel)
+  (emacs-os-ui-show "*Emacs OS Pictures*" #'emacs-os-pictures-render :keymap emacs-os-pictures-mode-map))
 
 (defun emacs-os-pictures-render ()
-  "Render active picture (GUI image or TUI half-block) and built-in editing controls."
-  (when (and emacs-os-pic--rel (not (string-empty-p emacs-os-pic--rel)))
-    (let* ((info (condition-case err
-                     (emacs-os-rpc "pictures.inspect" `((rel_path . ,emacs-os-pic--rel) (tui_cols . 60)))
-                   (error (list (cons 'error (error-message-string err))))))
-           (inhibit-read-only t))
-      (setq-local header-line-format nil)
-      (erase-buffer)
-      (if-let ((err (alist-get 'error info)))
-          (insert "\n  " (propertize "Pictures Studio\n\n" 'face 'emacs-os-title-face)
-                  "  " (propertize (format "%s\n" err) 'face 'emacs-os-muted-face))
-        (setq emacs-os-pic--siblings (append (alist-get 'siblings info) nil)
-              emacs-os-pic--idx (or (alist-get 'sibling_index info) 0))
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'image (emacs-os-color 'amber) 20 "I")
-                "  "
-                (propertize (alist-get 'name info) 'face 'emacs-os-title-face)
-                "   "
-                (propertize (format "%s  ·  %dx%d  ·  %d B  ·  %d/%d  %s"
-                                    (alist-get 'format info)
-                                    (alist-get 'width info)
-                                    (alist-get 'height info)
-                                    (alist-get 'size_bytes info)
-                                    (1+ emacs-os-pic--idx)
-                                    (max 1 (length emacs-os-pic--siblings))
-                                    (if (alist-get 'dirty info) "● Unsaved" ""))
-                            'face 'emacs-os-muted-face)
-                "\n\n  ")
-        ;; Edit toolbar pills
-        (emacs-os-ui-insert-pill "Prev" nil (lambda () (emacs-os-pictures-step -1)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Next" nil (lambda () (emacs-os-pictures-step 1)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Rotate 90" nil (lambda () (emacs-os-pictures-do-edit "rotate" '((degrees . 90)))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Flip H" nil (lambda () (emacs-os-pictures-do-edit "flip_h")))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Grayscale" nil (lambda () (emacs-os-pictures-do-edit "grayscale")))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Brighter" nil (lambda () (emacs-os-pictures-do-edit "brighten" '((delta . 15)))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Resize" nil
-                                 (lambda ()
-                                   (let ((w (read-number "New width: " (alist-get 'width info)))
-                                         (h (read-number "New height: " (alist-get 'height info))))
-                                     (emacs-os-pictures-do-edit "resize" `((width . ,w) (height . ,h))))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Crop" nil
-                                 (lambda ()
-                                   (let ((x (read-number "Crop X: " 0))
-                                         (y (read-number "Crop Y: " 0))
-                                         (w (read-number "Crop Width: " (/ (alist-get 'width info) 2)))
-                                         (h (read-number "Crop Height: " (/ (alist-get 'height info) 2))))
-                                     (emacs-os-pictures-do-edit "crop" `((x . ,x) (y . ,y) (width . ,w) (height . ,h))))))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Undo" nil (lambda () (emacs-os-pictures-do-edit "undo")))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Save" nil (lambda () (emacs-os-pictures-do-edit "save") (emacs-os-notify "Pictures" "Saved" emacs-os-pic--rel 'success)) t)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Save As" nil
-                                 (lambda ()
-                                   (let ((dst (read-string "Save As (e.g. converted.webp / .jpg / .png): ")))
-                                     (emacs-os-pictures-do-edit "save_as" `((dest_rel . ,dst)))
-                                     (emacs-os-notify "Pictures" "Converted & Saved" dst 'success))))
-        (insert "\n\n  ")
-        (let ((pp (alist-get 'preview_path info)))
-          (if (and (display-graphic-p) (display-images-p) pp (file-readable-p pp))
-              (insert-image (create-image pp nil nil :max-width 860 :max-height 520))
-            (dolist (ln (alist-get 'tui_halfblock info))
-              (insert "  " (propertize ln 'face 'fixed-pitch) "\n"))))
-        (insert "\n")
-        (goto-char (point-min))))))
+  "Fill the picture view."
+  (if (null emacs-os-pic--rel)
+      (progn
+        (emacs-os-ui-insert-header 'image "Pictures" "Look at pictures, crop, rotate and convert them")
+        (emacs-os-media--insert-library 'image #'emacs-os-pictures-open "There are no pictures in the workspace yet."))
+    (let* ((window (emacs-os-ui--window))
+           (info (emacs-os-rpc "pictures.inspect"
+                               `((rel_path . ,emacs-os-pic--rel)
+                                 ,@(unless (display-graphic-p)
+                                     `((tui_cols . ,(max 16 (- (window-body-width window) 2)))
+                                       (tui_rows . ,(max 8 (- (window-body-height window) 9))))))))
+           (vector (alist-get 'is_svg info)) (count (length (alist-get 'siblings info))))
+      (setq emacs-os-pic--info info)
+      (emacs-os-ui-insert-header
+       'image (alist-get 'name info)
+       (concat (format "%s, %d × %d, %s" (alist-get 'format info) (alist-get 'width info) (alist-get 'height info)
+                       (emacs-os-files--human-size (alist-get 'size_bytes info)))
+               (if (> count 1) (format ", %d of %d in this folder" (1+ (or (alist-get 'sibling_index info) 0)) count) "")
+               (if (alist-get 'dirty info) ", changes not saved" "")))
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "All pictures" nil (lambda () (emacs-os-pictures-open)))
+       (and (> count 1)
+            (list (emacs-os-ui-pill "Previous" nil #'emacs-os-pictures-previous :key "p")
+                  (emacs-os-ui-pill "Next" nil #'emacs-os-pictures-next :key "n")))
+       (unless vector
+         (list (emacs-os-ui-pill "Rotate" nil #'emacs-os-pictures-rotate :key "r")
+               (emacs-os-ui-pill "Flip" nil (lambda () (emacs-os-pictures-do-edit "flip_h")))
+               (emacs-os-ui-pill "Crop" nil #'emacs-os-pictures-crop)
+               (emacs-os-ui-pill "Resize" nil #'emacs-os-pictures-resize)
+               (emacs-os-ui-pill "Gray" nil (lambda () (emacs-os-pictures-do-edit "grayscale")))
+               (emacs-os-ui-pill "Brighter" nil (lambda () (emacs-os-pictures-do-edit "brighten" '((delta . 15)))))
+               (emacs-os-ui-pill "Darker" nil (lambda () (emacs-os-pictures-do-edit "brighten" '((delta . -15)))))
+               (and (alist-get 'can_undo info) (emacs-os-ui-pill "Undo" 'history #'emacs-os-pictures-undo :key "u"))
+               (emacs-os-ui-pill "Save as" nil #'emacs-os-pictures-save-as)
+               (and (alist-get 'dirty info) (emacs-os-ui-pill "Save" nil #'emacs-os-pictures-save :primary t :key "Ctrl+S")))))
+      (insert "\n")
+      (let ((file (alist-get 'preview_path info)))
+        (if (and (display-graphic-p) file (file-readable-p file))
+            (progn
+              (insert-image (create-image file nil nil :scale 1
+                                          :max-width (max 100 (- (window-body-width window t) 12))
+                                          :max-height (max 160 (- (window-body-height window t) (emacs-os-ui-px 190)))))
+              (insert "\n"))
+          (if vector
+              (emacs-os-ui-insert-note "Drawings (SVG) are only shown in the window version of Emacs OS.")
+            (emacs-os-pictures--insert-blocks (alist-get 'tui_pixels info))))))))
 
-(defun emacs-os-pictures-do-edit (op &optional extra)
-  (emacs-os-rpc "pictures.edit" (append `((rel_path . ,emacs-os-pic--rel) (op . ,op)) extra))
-  (emacs-os-pictures-render))
+(defun emacs-os-pictures--insert-blocks (rows)
+  "Insert the picture with half blocks for a terminal.
+ROWS are lines of pixels, each a string of six hexadecimal digits per
+pixel; two of them make a line of text."
+  (while rows
+    (let ((top (pop rows)) (bottom (or (car rows) "")) (i 0))
+      (pop rows)
+      (while (< i (length top))
+        (insert (propertize "▀" 'face
+                            `(:foreground ,(concat "#" (substring top i (+ i 6)))
+                              ,@(and (> (length bottom) i)
+                                     `(:background ,(concat "#" (substring bottom i (+ i 6))))))))
+        (setq i (+ i 6)))
+      (insert "\n"))))
 
-(defun emacs-os-pictures-step (delta)
-  (when (> (length emacs-os-pic--siblings) 1)
-    (let ((n (mod (+ emacs-os-pic--idx delta) (length emacs-os-pic--siblings))))
-      (setq emacs-os-pic--rel (nth n emacs-os-pic--siblings))
-      (emacs-os-pictures-render))))
+(defun emacs-os-pictures-do-edit (op &optional arguments)
+  "Do OP with ARGUMENTS to the picture and show the result."
+  (emacs-os-rpc "pictures.edit" (append `((rel_path . ,(or emacs-os-pic--rel (user-error "Open a picture first"))) (op . ,op)) arguments))
+  (emacs-os-ui-render "*Emacs OS Pictures*"))
+
+(defun emacs-os-pictures-rotate () "Rotate the picture to the right." (interactive) (emacs-os-pictures-do-edit "rotate" '((degrees . 90))))
+(defun emacs-os-pictures-undo () "Undo the last change of the picture." (interactive) (emacs-os-pictures-do-edit "undo"))
+
+(defun emacs-os-pictures-save ()
+  "Save the changes of the picture."
+  (interactive)
+  (emacs-os-pictures-do-edit "save")
+  (message "Saved %s." emacs-os-pic--rel))
+
+(defun emacs-os-pictures-save-as ()
+  "Save the picture under another name, in the format of its extension."
+  (interactive)
+  (when-let* ((dest (emacs-os-ui-read "Save as (.png, .jpg, .webp ...): " (file-name-sans-extension emacs-os-pic--rel))))
+    (unless (eq (emacs-os-media--kind dest) 'image) (user-error "End the name with .png, .jpg or .webp"))
+    (when (or (not (file-exists-p (emacs-os--enclave-abs-path dest))) (yes-or-no-p (format "%s exists already. Replace it? " dest)))
+      (emacs-os-pictures-do-edit "save_as" `((dest_rel . ,dest)))
+      (message "Saved %s." dest))))
+
+(defun emacs-os-pictures-resize ()
+  "Change the size of the picture; the height follows the width."
+  (interactive)
+  (let* ((w (alist-get 'width emacs-os-pic--info)) (h (alist-get 'height emacs-os-pic--info))
+         (width (read-number "New width in pixels: " w)))
+    (unless (< 0 width 20001) (user-error "The width must be between 1 and 20000"))
+    (emacs-os-pictures-do-edit "resize" `((width . ,(round width)) (height . ,(max 1 (round (/ (* (float h) width) w))))))))
+
+(defun emacs-os-pictures-crop ()
+  "Cut off a part of the picture at each side."
+  (interactive)
+  (let* ((w (alist-get 'width emacs-os-pic--info)) (h (alist-get 'height emacs-os-pic--info))
+         (cut (mapcar (lambda (side) (max 0 (round (read-number (format "Cut off at the %s, in pixels of %d × %d: " side w h) 0))))
+                      '("left" "right" "top" "bottom")))
+         (width (- w (nth 0 cut) (nth 1 cut))) (height (- h (nth 2 cut) (nth 3 cut))))
+    (unless (and (> width 0) (> height 0)) (user-error "Nothing would be left"))
+    (emacs-os-pictures-do-edit "crop" `((x . ,(nth 0 cut)) (y . ,(nth 2 cut)) (width . ,width) (height . ,height)))))
+
+(defun emacs-os-pictures-step (n)
+  "Show the picture N further in this folder."
+  (let ((all (alist-get 'siblings emacs-os-pic--info)))
+    (when (length> all 1)
+      (setq emacs-os-pic--rel (nth (mod (+ (or (alist-get 'sibling_index emacs-os-pic--info) 0) n) (length all)) all))
+      (emacs-os-ui-render "*Emacs OS Pictures*"))))
+
+(defun emacs-os-pictures-next () "Show the next picture." (interactive) (emacs-os-pictures-step 1))
+(defun emacs-os-pictures-previous () "Show the picture before." (interactive) (emacs-os-pictures-step -1))
 
 ;; ---------------------------------------------------------------------------
-;; 6. Gapless Background Music Player (DNR Night Watch Aesthetic)
+;; Music
 ;; ---------------------------------------------------------------------------
 
-(defvar emacs-os-music-refresh-timer nil)
+(defvar emacs-os-music-status nil "What the player reported last.")
+(defvar emacs-os-music-refresh-timer nil "Timer that follows the player while it plays.")
 
 (defvar emacs-os-music-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "SPC") #'emacs-os-music-toggle)
-    (define-key map (kbd "C-<left>") #'emacs-os-music-prev)
-    (define-key map (kbd "C-<right>") #'emacs-os-music-next)
-    (define-key map (kbd "<left>") (lambda () (interactive) (emacs-os-music-seek -10)))
-    (define-key map (kbd "<right>") (lambda () (interactive) (emacs-os-music-seek 10)))
-    (define-key map (kbd "+") (lambda () (interactive) (emacs-os-music-volume-delta 10)))
-    (define-key map (kbd "=") (lambda () (interactive) (emacs-os-music-volume-delta 10)))
-    (define-key map (kbd "-") (lambda () (interactive) (emacs-os-music-volume-delta -10)))
-    (define-key map (kbd "<f8>") #'emacs-os-music-cycle-order)
-    (define-key map (kbd "g") #'emacs-os-music-render)
+    (pcase-dolist (`(,key . ,command)
+                   '(("SPC" . emacs-os-music-toggle) ("n" . emacs-os-music-next) ("p" . emacs-os-music-prev)
+                     ("C-<right>" . emacs-os-music-next) ("C-<left>" . emacs-os-music-prev)
+                     ("<right>" . emacs-os-music-forward) ("<left>" . emacs-os-music-rewind)
+                     ("+" . emacs-os-music-louder) ("=" . emacs-os-music-louder) ("-" . emacs-os-music-quieter)
+                     ("<f8>" . emacs-os-music-cycle-order) ("o" . emacs-os-music-pick-file)))
+      (define-key map (kbd key) command))
     map)
-  "Keymap for Emacs OS Music Player.")
+  "Keys of the music player.")
 
-(define-derived-mode emacs-os-music-mode special-mode "Music"
-  "Gapless background music player."
-  (setq truncate-lines t
-        cursor-type nil)
-  (emacs-os-ui-setup-buffer))
+(defconst emacs-os-music--orders
+  '(("in_order" . "In order") ("repeat_all" . "Repeat all") ("repeat_one" . "Repeat one") ("shuffle" . "Shuffle"))
+  "What the orders are called.")
 
-(defun emacs-os-music-open (&optional play-rel)
-  "Open the responsive 2-Pane Music Studio (Deck Left + Queue Right on >= 1000px)."
+(defun emacs-os-music-open (&optional rel)
+  "Show the music player; play REL if given."
   (interactive)
-  (when (and play-rel (not (string-empty-p play-rel)))
-    (emacs-os-rpc "music.play" `((rel_path . ,play-rel))))
-  (let* ((deck-buf (get-buffer-create "*Emacs OS Music*"))
-         (queue-buf (get-buffer-create "*Emacs OS Music Queue*"))
-         (split-p (>= (emacs-os-ui-workspace-px) 1000)))
-    (if split-p
-        (emacs-os-ui-split-master-detail deck-buf queue-buf 0.36)
-      (emacs-os-ui-clear-workspace)
-      (switch-to-buffer deck-buf))
-    (with-current-buffer deck-buf
-      (unless (derived-mode-p 'emacs-os-music-mode) (emacs-os-music-mode)))
-    (emacs-os-music-render)
-    (emacs-os-ui-register-responsive "*Emacs OS Music*" #'emacs-os-music-open)
-    (when emacs-os-music-refresh-timer (cancel-timer emacs-os-music-refresh-timer))
-    (setq emacs-os-music-refresh-timer
-          (run-at-time 1.2 1.2
-                       (lambda ()
-                         (when (get-buffer-window "*Emacs OS Music*")
-                           (emacs-os-music-render))
-                         (force-mode-line-update t))))
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+  (setq emacs-os-music-status
+        (if rel (emacs-os-rpc "music.play" `((rel_path . ,rel))) (emacs-os-rpc "music.status")))
+  (emacs-os-ui-show "*Emacs OS Music*" #'emacs-os-music-render
+                    :keymap emacs-os-music-mode-map
+                    :companion '("*Emacs OS Queue*" emacs-os-music--render-queue 0.42 110))
+  (emacs-os-music--follow))
 
-(defun emacs-os-music--insert-queue (queue idx)
-  "Insert the numbered playlist queue with active highlight into current buffer."
-  (insert "  " (propertize "Playlist Queue\n\n" 'face 'emacs-os-subtitle-face))
-  (if (null queue)
-      (progn
-        (insert "  " (propertize "Queue is empty. Press Enter on any MP3/FLAC/WAV/OGG/M4A file in Files, or click below.\n\n  "
-                                 'face 'emacs-os-muted-face))
-        (emacs-os-ui-insert-pill "Open Audio File" 'music #'emacs-os-music-pick-file t)
-        (insert "\n\n"))
-    (let ((i 0))
-      (dolist (tr queue)
-        (let* ((active-p (= i idx))
-               (tr-idx i)
-               (td (float (or (alist-get 'duration_sec tr) 0)))
-               (tstr (format "%d:%02d" (/ (truncate td) 60) (mod (truncate td) 60)))
-               (row-txt (concat (format " %s %2d  " (if active-p "ılı" "   ") (1+ i))
-                                (truncate-string-to-width (or (alist-get 'title tr) "Track") 34 nil nil "…")
-                                (propertize " " 'display '(space :align-to 44))
-                                (truncate-string-to-width (or (alist-get 'artist tr) "") 22 nil nil "…")
-                                (propertize " " 'display '(space :align-to 68))
-                                tstr
-                                " ")))
-          (insert "  ")
-          (insert-text-button row-txt
-                              'face (if active-p 'emacs-os-active-row-face 'default)
-                              'follow-link t
-                              'action (lambda (_)
-                                        (emacs-os-rpc "music.select" `((index . ,tr-idx)))
-                                        (emacs-os-music-render)))
-          (insert "\n"))
-        (setq i (1+ i))))
-    (insert "\n")))
+(defun emacs-os-music--playing-p ()
+  "Return non-nil while music plays."
+  (equal (alist-get 'state emacs-os-music-status) "playing"))
+
+(defun emacs-os-music--update (status)
+  "Show STATUS."
+  (let ((track (alist-get 'index emacs-os-music-status)))
+    (setq emacs-os-music-status status)
+    (when (get-buffer-window "*Emacs OS Music*") (emacs-os-ui-render "*Emacs OS Music*"))
+    (when (and (get-buffer-window "*Emacs OS Queue*") (not (eql track (alist-get 'index status))))
+      (emacs-os-ui-render "*Emacs OS Queue*"))
+    (force-mode-line-update t)
+    (emacs-os-music--follow)))
+
+(defun emacs-os-music--follow ()
+  "Ask for the state of the player every second as long as it plays."
+  (when emacs-os-music-refresh-timer (cancel-timer emacs-os-music-refresh-timer))
+  (setq emacs-os-music-refresh-timer
+        (and (emacs-os-music--playing-p)
+             (run-at-time 1 nil (lambda ()
+                                  (emacs-os-rpc-async "music.status" nil #'emacs-os-music--update))))))
+
+(defun emacs-os-music--do (method &optional params)
+  "Call METHOD with PARAMS and show the new state."
+  (emacs-os-music--update (emacs-os-rpc method params)))
+
+(defun emacs-os-music--clock (seconds)
+  "Return SECONDS as minutes and seconds."
+  (let ((s (truncate (or seconds 0)))) (format "%d:%02d" (/ s 60) (mod s 60))))
 
 (defun emacs-os-music-render ()
-  "Render the responsive 2-pane Music Studio (SVG album art & equalizer left, playlist queue right)."
-  (when-let ((buf (get-buffer "*Emacs OS Music*")))
-    (let* ((st (emacs-os-rpc-safe "music.status"))
-           (state (or (alist-get 'state st) "stopped"))
-           (cur (alist-get 'current st))
-           (queue (append (alist-get 'queue st) nil))
-           (idx (or (alist-get 'index st) 0))
-           (pos (float (or (alist-get 'position_sec st) 0)))
-           (dur (float (or (alist-get 'duration_sec st) 0)))
-           (vol (or (alist-get 'volume st) 80))
-           (ord (or (alist-get 'order st) "in_order"))
-           (spec (append (alist-get 'spectrum st) nil))
-           (qbuf (get-buffer "*Emacs OS Music Queue*"))
-           (split-p (and qbuf (get-buffer-window qbuf))))
-      (with-current-buffer buf
-        (let ((inhibit-read-only t))
-          (setq-local header-line-format nil)
-          (erase-buffer)
-          (insert "\n  "
-                  (emacs-os-svg-icon-string 'music (emacs-os-color 'amber) 20 "♪")
-                  "  "
-                  (propertize "Music" 'face 'emacs-os-title-face)
-                  "   "
-                  (propertize (format "%d track%s" (length queue) (if (= (length queue) 1) "" "s"))
-                              'face 'emacs-os-muted-face)
-                  "\n\n  ")
-          (if (emacs-os-svg-available-p)
-              (let* ((title (or (alist-get 'title cur) "No Track Playing"))
-                     (artist (or (alist-get 'artist cur) "Open a song in Files or click Pick Track"))
-                     (meta (if cur
-                               (format "%s · %.1f kHz" (alist-get 'codec cur) (/ (float (or (alist-get 'sample_rate cur) 44100)) 1000.0))
-                             "MP3 · FLAC · OGG · WAV · AAC · ALAC · Opus"))
-                     (svg (emacs-os-ui-music-card-svg title artist meta pos dur spec (equal state "playing") vol ord)))
-                (emacs-os-ui-insert-svg-button svg #'emacs-os-music-toggle "Click to Play / Pause")
-                (insert "\n\n"))
-            (insert (propertize (format "  ♪ %s - %s [%s | %d%% | %s]\n\n"
-                                        (or (alist-get 'title cur) "Stopped")
-                                        (or (alist-get 'artist cur) "")
-                                        state vol ord)
-                                'face 'emacs-os-amber-face)))
-          (unless split-p
-            (emacs-os-music--insert-queue queue idx))
-          (emacs-os-ui-insert-keycap-bar
-           `(("Space" ,(if (equal state "playing") "Pause" "Play") ,#'emacs-os-music-toggle)
-             ("Prev" "Prev" ,#'emacs-os-music-prev)
-             ("Next" "Next" ,#'emacs-os-music-next)
-             ("+" "Vol+" ,(lambda () (emacs-os-music-volume-delta 10)))
-             ("-" "Vol-" ,(lambda () (emacs-os-music-volume-delta -10)))
-             ("F8" ,(format "%s" ord) ,#'emacs-os-music-cycle-order)
-             ("Open" "Pick Track" ,#'emacs-os-music-pick-file)))
-          (goto-char (point-min))))
-      (when split-p
-        (with-current-buffer qbuf
-          (let ((inhibit-read-only t))
-            (special-mode)
-            (setq-local cursor-type nil header-line-format nil)
-            (emacs-os-ui-setup-buffer 'bg-alt)
-            (erase-buffer)
-            (insert "\n")
-            (emacs-os-music--insert-queue queue idx)
-            (goto-char (point-min))))))))
+  "Fill the player."
+  (let* ((status emacs-os-music-status) (track (alist-get 'current status)) (playing (emacs-os-music--playing-p))
+         (position (float (or (alist-get 'position_sec status) 0))) (duration (float (or (alist-get 'duration_sec status) 0)))
+         (volume (or (alist-get 'volume status) 80))
+         (order (or (cdr (assoc (alist-get 'order status) emacs-os-music--orders)) "In order")))
+    (emacs-os-ui-insert-header 'music "Music" nil)
+    (if (null track)
+        (emacs-os-media--insert-library 'music #'emacs-os-music-open
+                                        "There is no music in the workspace yet. MP3, FLAC, OGG, WAV, AAC, ALAC and Opus files can be played.")
+      (if (emacs-os-svg-available-p)
+          (insert (emacs-os-ui-button
+                   (or (alist-get 'title track) "Track") #'emacs-os-music-toggle 'pointer 'hand
+                   'help-echo (if playing "Pause" "Play")
+                   'display (emacs-os-ui-music-card
+                             (alist-get 'title track) (alist-get 'artist track)
+                             (format "%s, %.1f kHz" (alist-get 'codec track) (/ (or (alist-get 'sample_rate track) 44100) 1000.0))
+                             position duration (alist-get 'spectrum status) playing volume order))
+                  "\n\n")
+        (insert (propertize (or (alist-get 'title track) "Track") 'face 'emacs-os-amber-face) "\n"
+                (propertize (or (alist-get 'artist track) "") 'face 'emacs-os-muted-face) "\n\n"
+                (emacs-os-ui-size-bar (if (> duration 0) (/ position duration) 0) (min 50 (- (emacs-os-ui-window-width) 2))) "\n"
+                (propertize (format "%s of %s, volume %d%%" (emacs-os-music--clock position) (emacs-os-music--clock duration) volume)
+                            'face 'emacs-os-muted-face)
+                "\n\n"))
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "Previous" nil #'emacs-os-music-prev :key "p")
+       (emacs-os-ui-pill (if playing "Pause" "Play") nil #'emacs-os-music-toggle :primary t :key "Space")
+       (emacs-os-ui-pill "Next" nil #'emacs-os-music-next :key "n")
+       (emacs-os-ui-pill "Quieter" nil #'emacs-os-music-quieter :key "-")
+       (emacs-os-ui-pill "Louder" nil #'emacs-os-music-louder :key "+")
+       (emacs-os-ui-pill order nil #'emacs-os-music-cycle-order :key "F8")
+       (emacs-os-ui-pill "Play a file" 'folder #'emacs-os-music-pick-file :key "o"))
+      (unless (emacs-os-ui-companion-p) (emacs-os-music--insert-queue)))))
+
+(defun emacs-os-music--render-queue ()
+  "Fill the pane with the queue."
+  (emacs-os-music--insert-queue))
+
+(defun emacs-os-music--insert-queue ()
+  "Insert the queue."
+  (let ((queue (alist-get 'queue emacs-os-music-status)) (current (alist-get 'index emacs-os-music-status)) (i 0))
+    (emacs-os-ui-insert-heading "Queue" (format (if (length= queue 1) "%d track" "%d tracks") (length queue)))
+    (insert "\n")
+    (unless queue
+      (emacs-os-ui-insert-note "Play a file, and the others in its folder follow."))
+    (dolist (track queue)
+      (let ((n i))
+        (emacs-os-ui-insert-row
+         `((,(number-to-string (1+ n)) :width 3 :face emacs-os-muted-face)
+           (,(or (alist-get 'title track) "Track") :flex 3)
+           (,(or (alist-get 'artist track) "") :flex 2 :from 60 :face emacs-os-muted-face)
+           (,(emacs-os-music--clock (alist-get 'duration_sec track)) :width 6 :align right :face emacs-os-muted-face))
+         :id n :data track :selected (eql n current)
+         :action (lambda ()
+                   (emacs-os-music--do "music.select" `((index . ,n)))
+                   (when (get-buffer-window "*Emacs OS Queue*") (emacs-os-ui-render "*Emacs OS Queue*")))))
+      (setq i (1+ i)))))
 
 (defun emacs-os-music-pick-file ()
+  "Choose a file to play."
   (interactive)
-  (let* ((found (emacs-os-rpc-safe "fs.find" '((query . "") (limit . 200))))
-         (paths (cl-remove-if-not
-                 (lambda (p) (string-match-p "\\.\\(mp3\\|flac\\|ogg\\|wav\\|m4a\\|aac\\|opus\\|aiff?\\)$" (downcase p)))
-                 (mapcar (lambda (x) (alist-get 'rel_path x)) found)))
-         (pick (if paths
-                   (completing-read "Play audio file: " paths nil nil)
-                 (read-string "Workspace audio relative path: "))))
-    (when (not (string-empty-p pick))
-      (emacs-os-music-open pick))))
+  (when-let* ((file (emacs-os-files-pick "Play: " (alist-get 'music emacs-os-media-extensions))))
+    (emacs-os-music-open file)))
 
-(defun emacs-os-music-toggle () (interactive) (emacs-os-rpc-safe "music.toggle") (emacs-os-music-render) (force-mode-line-update t))
-(defun emacs-os-music-next () (interactive) (emacs-os-rpc-safe "music.next") (emacs-os-music-render) (force-mode-line-update t))
-(defun emacs-os-music-prev () (interactive) (emacs-os-rpc-safe "music.prev") (emacs-os-music-render) (force-mode-line-update t))
-(defun emacs-os-music-seek (sec) (interactive "nSeek seconds: ") (emacs-os-rpc-safe "music.seek" `((delta_sec . ,sec))) (emacs-os-music-render))
-(defun emacs-os-music-cycle-order () (interactive) (emacs-os-rpc-safe "music.order") (emacs-os-music-render))
+(defun emacs-os-music-toggle ()
+  "Play or pause; without music, choose some."
+  (interactive)
+  (if (alist-get 'current (emacs-os-rpc "music.status"))
+      (emacs-os-music--do "music.toggle")
+    (emacs-os-music-pick-file)))
+
+(defun emacs-os-music--step (method)
+  "Call METHOD to go to another track, if there is a queue."
+  (if (alist-get 'queue (emacs-os-rpc "music.status"))
+      (emacs-os-music--do method)
+    (message "Nothing is playing.")))
+
+(defun emacs-os-music-next () "Play the next track." (interactive) (emacs-os-music--step "music.next"))
+(defun emacs-os-music-prev () "Play the track before." (interactive) (emacs-os-music--step "music.prev"))
+(defun emacs-os-music-seek (seconds) "Go SECONDS on." (interactive "nSeconds: ") (emacs-os-music--do "music.seek" `((delta_sec . ,seconds))))
+(defun emacs-os-music-forward () "Go 10 seconds on." (interactive) (emacs-os-music-seek 10))
+(defun emacs-os-music-rewind () "Go 10 seconds back." (interactive) (emacs-os-music-seek -10))
+(defun emacs-os-music-cycle-order () "Change the order of the tracks." (interactive) (emacs-os-music--do "music.order"))
+
 (defun emacs-os-music-volume-delta (delta)
-  (interactive "nVolume delta: ")
-  (let* ((st (emacs-os-rpc-safe "music.status"))
-         (cur (or (alist-get 'volume st) 80))
-         (next (max 0 (min 100 (+ cur delta)))))
-    (emacs-os-rpc-safe "music.volume" `((volume . ,next)))
-    (emacs-os-music-render)))
+  "Change the volume by DELTA percent."
+  (interactive "nChange volume by: ")
+  (emacs-os-music--do "music.volume"
+                      `((volume . ,(max 0 (min 100 (+ (or (alist-get 'volume emacs-os-music-status) 80) delta)))))))
+
+(defun emacs-os-music-louder () "Play louder." (interactive) (emacs-os-music-volume-delta 10))
+(defun emacs-os-music-quieter () "Play more quietly." (interactive) (emacs-os-music-volume-delta -10))
 
 (defun emacs-os-music-modeline-segment ()
-  "Return compact Now Playing badge for the global status bar when active."
-  (when (and (boundp 'emacs-os-daemon-ready) emacs-os-daemon-ready)
-    (let* ((st (emacs-os-rpc-safe "music.status"))
-           (state (alist-get 'state st)))
-      (when (member state '("playing" "paused"))
-        (let* ((cur (alist-get 'current st))
-               (title (or (alist-get 'title cur) "Track"))
-               (pos (truncate (or (alist-get 'position_sec st) 0)))
-               (dur (truncate (or (alist-get 'duration_sec st) 0))))
-          (propertize (format "  %s %s (%d:%02d/%d:%02d)  "
-                              (if (equal state "playing") "♪" "⏸")
-                              (truncate-string-to-width title 20 nil nil "…")
-                              (/ pos 60) (mod pos 60) (/ dur 60) (mod dur 60))
-                      'face 'emacs-os-amber-face))))))
+  "Return what is playing, for the status line."
+  (when (member (alist-get 'state emacs-os-music-status) '("playing" "paused"))
+    (propertize (format "   %s %s  %s" (if (emacs-os-music--playing-p) "♪" "Paused:")
+                        (truncate-string-to-width (or (alist-get 'title (alist-get 'current emacs-os-music-status)) "Track") 24 nil nil "…")
+                        (emacs-os-music--clock (alist-get 'position_sec emacs-os-music-status)))
+                'face 'emacs-os-amber-face)))
 
 ;; ---------------------------------------------------------------------------
-;; 7. Smart File Dispatch & Code Editor Ergonomics (DNR Editor Parity)
+;; Editor
 ;; ---------------------------------------------------------------------------
-
-(defun emacs-os-open-enclave-file (rel-path)
-  "Open workspace file REL-PATH in the best built-in Emacs OS studio."
-  (let ((ext (downcase (or (file-name-extension rel-path) ""))))
-    (cond
-     ((string= ext "pdf") (emacs-os-pdf-open rel-path))
-     ((member ext '("xlsx" "xlsm" "xlsb" "xls" "ods" "docx" "pptx"))
-      (emacs-os-office-open rel-path))
-     ((member ext '("png" "jpg" "jpeg" "gif" "webp" "bmp" "ico" "tiff" "tif" "qoi" "svg"))
-      (emacs-os-pictures-open rel-path))
-     ((member ext '("mp3" "flac" "ogg" "wav" "m4a" "aac" "opus" "aiff" "aif"))
-      (emacs-os-music-open rel-path))
-     (t
-      (when (fboundp 'emacs-os-files-open-path)
-        (emacs-os-files-open-path rel-path))))))
 
 (defun emacs-os-editor-goto-line-col (spec)
-  "Go to LINE or LINE:COL (DNR Ctrl+L style, e.g. `120:5')."
-  (interactive "sGo to line or line:col: ")
-  (let* ((parts (split-string (string-trim spec) ":"))
-         (ln (string-to-number (or (car parts) "1")))
-         (col (if (cadr parts) (max 0 (1- (string-to-number (cadr parts)))) 0)))
+  "Go to SPEC, a line or line:column."
+  (interactive "sGo to line (or line:column): ")
+  (unless (string-match "\\`\\s-*\\([0-9]+\\)\\(?:[:,]\\([0-9]+\\)\\)?\\s-*\\'" spec)
+    (user-error "Write the place like 120 or 120:5"))
+  (let ((line (string-to-number (match-string 1 spec)))
+        (column (if (match-string 2 spec) (string-to-number (match-string 2 spec)) 1)))
+    (push-mark nil t)
     (goto-char (point-min))
-    (forward-line (max 0 (1- ln)))
-    (move-to-column col)))
+    (forward-line (max 0 (1- line)))
+    (move-to-column (max 0 (1- column)))))
 
 (defun emacs-os-editor-toggle-comment ()
-  "Toggle comment on current line or selected region (Ctrl+/)."
+  "Comment or uncomment the selected lines, or this one."
   (interactive)
-  (if (use-region-p)
-      (comment-or-uncomment-region (region-beginning) (region-end))
-    (comment-or-uncomment-region (line-beginning-position) (line-end-position))))
+  (cond (buffer-read-only (message "Nothing to comment here."))
+        ((not comment-start) (message "This kind of text has no comments."))
+        ((use-region-p) (comment-or-uncomment-region (region-beginning) (region-end)))
+        (t (comment-line 1))))
 
 (defun emacs-os-editor-outline ()
-  "Jump to function, class, or heading definition in current buffer (Alt+F1)."
+  "Go to a heading or definition in this text."
   (interactive)
-  (call-interactively #'imenu))
+  (condition-case nil
+      (call-interactively #'imenu)
+    (imenu-unavailable (message "This text has no outline."))
+    (user-error (message "This text has no outline."))))
 
 (defun emacs-os-editor-expand-selection ()
-  "Incrementally expand selection around point (Alt+Up)."
+  "Select the word here, or more around what is selected."
   (interactive)
   (if (not (use-region-p))
-      (let ((bounds (or (bounds-of-thing-at-point 'symbol)
-                        (bounds-of-thing-at-point 'word))))
-        (if bounds
-            (progn (goto-char (car bounds)) (push-mark (cdr bounds) t t))
-          (mark-sexp)))
-    (condition-case nil
-        (let ((beg (region-beginning))
-              (end (region-end)))
-          (goto-char beg)
-          (backward-up-list 1)
-          (let ((new-beg (point)))
-            (forward-sexp 1)
-            (let ((new-end (point)))
-              (goto-char new-beg)
-              (push-mark (max end new-end) t t))))
-      (error (mark-paragraph)))))
+      (when-let* ((bounds (or (bounds-of-thing-at-point 'symbol) (bounds-of-thing-at-point 'line))))
+        (goto-char (car bounds))
+        (push-mark (cdr bounds) t t))
+    (let ((start (region-beginning)) (end (region-end)))
+      (condition-case nil
+          (progn
+            (goto-char start)
+            (backward-up-list 1 t t)
+            (let ((open (point)))
+              (forward-sexp 1)
+              (push-mark (max end (point)) t t)
+              (goto-char open)))
+        (error (let ((lines (cons (progn (goto-char start) (line-beginning-position))
+                                  (progn (goto-char end) (if (bolp) (point) (line-beginning-position 2))))))
+                 (if (and (= (car lines) start) (= (cdr lines) end))
+                     (progn (push-mark (point-max) t t) (goto-char (point-min)))
+                   (push-mark (cdr lines) t t)
+                   (goto-char (car lines)))))))))
 
 (provide 'emacs-os-media)
 ;;; emacs-os-media.el ends here

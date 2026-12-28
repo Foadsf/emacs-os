@@ -1,4 +1,4 @@
-;;; emacs-os-boot.el --- Entry point for the Emacs OS unified GUI/TUI shell -*- lexical-binding: t; -*-
+;;; emacs-os-boot.el --- Start Emacs OS -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -6,52 +6,60 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'emacs-os-state)
 (require 'emacs-os-theme)
-(require 'emacs-os-ui)
-(require 'emacs-os-graphics)
 (require 'emacs-os-client)
+(require 'emacs-os-ui)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
 (require 'emacs-os-sidebar)
 (require 'emacs-os-files)
 (require 'emacs-os-media)
+(require 'emacs-os-mail)
+(require 'emacs-os-calendar)
+(require 'emacs-os-session)
 (require 'emacs-os-accounts)
 (require 'emacs-os-apps)
 (require 'emacs-os-palette)
 (require 'emacs-os-assistant)
-(require 'emacs-os-keys)
 (require 'emacs-os-dashboard)
+(require 'emacs-os-keys)
 
-(defvar emacs-os-booted nil "Non-nil once Emacs OS shell has started.")
-(defvar emacs-os-recovery-timer nil "Periodic timer saving crash-recovery drafts.")
+(defvar emacs-os-booted nil "Non-nil once Emacs OS has started.")
+(defvar emacs-os-recovery-timer nil "Timer that keeps copies of unsaved text.")
 
-(defun emacs-os--confirm-exit ()
-  "Ensure unsaved buffers are noticed before exiting Emacs OS."
+(defun emacs-os--before-exit ()
+  "Keep unsaved text before Emacs OS ends."
   (emacs-os-recovery-autosave)
   t)
 
-(defun display-startup-echo-area-message ()
-  "Keep the startup echo area completely clean in Emacs OS."
-  (message ""))
-
 (defun emacs-os-start ()
-  "Boot the Emacs OS workspace shell across GUI and TUI frames."
+  "Start the shell in this frame."
   (interactive)
   (unless emacs-os-booted
-    (setq emacs-os-booted t)
+    (setq emacs-os-booted t
+          emacs-os-focus-assist (emacs-os-state-get 'do-not-disturb))
     (emacs-os-configure-chrome)
     (emacs-os-daemon-start)
     (emacs-os-workspaces-init)
-    (emacs-os-apply-keymap-profile emacs-os-keymap-profile)
-    (add-hook 'kill-emacs-query-functions #'emacs-os--confirm-exit)
-    (when emacs-os-recovery-timer (cancel-timer emacs-os-recovery-timer))
-    (setq emacs-os-recovery-timer
-          (run-with-idle-timer 10 t #'emacs-os-recovery-autosave))
-    (when (display-graphic-p)
-      (emacs-os-sidebar-open))
-    (emacs-os-dashboard-open)
+    (emacs-os-apply-keymap-profile (emacs-os-state-get 'keyboard 'cua))
+    (add-hook 'kill-emacs-query-functions #'emacs-os--before-exit)
+    (setq emacs-os-recovery-timer (run-with-idle-timer 10 t #'emacs-os-recovery-autosave))
+    (let ((active (alist-get 'active (emacs-os-rpc-safe "session.status"))))
+      (when-let* ((root (alist-get 'workspace_root active)))
+        (setq-default default-directory (file-name-as-directory root))
+        (with-current-buffer "*scratch*" (setq default-directory (default-value 'default-directory))))
+      (if (alist-get 'locked active)
+          (emacs-os-lock-show)
+        (when (and (emacs-os-sidebar--wanted-p) (emacs-os-sidebar--fits-p))
+          (emacs-os-sidebar-open))
+        (emacs-os-dashboard-open)
+        (when (emacs-os-rpc-safe "recovery.list_drafts")
+          (emacs-os-notify "Recovery" "Some text was not saved last time" "Look for Recovery in Search (Ctrl+K)." 'warning))))
+    (when (emacs-os-daemon-ready-p) (emacs-os-session-apply-policy))
     (redisplay t)
-    (message "")))
+    ;; Instead of the greeting of Emacs.
+    (message nil)))
 
 (provide 'emacs-os-boot)
 ;;; emacs-os-boot.el ends here

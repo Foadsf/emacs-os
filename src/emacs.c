@@ -31,6 +31,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #define MAIN_PROGRAM
 #include "lisp.h"
+#include "emacs_os.h"
 #include "sysstdio.h"
 
 #ifdef HAVE_ANDROID
@@ -1513,7 +1514,7 @@ main (int argc, char **argv)
   skip_args = 0;
   if (argmatch (argv, argc, "-print-version", "--print-version", 13, NULL, &skip_args))
     {
-      puts ("0.5.0");
+      puts (EMACS_OS_VERSION_STRING);
       exit (0);
     }
   if (argmatch (argv, argc, "-version", "--version", 3, NULL, &skip_args))

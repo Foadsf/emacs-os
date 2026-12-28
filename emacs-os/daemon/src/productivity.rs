@@ -163,27 +163,85 @@ pub fn fetch_weather(lat: f64, lon: f64, location_label: &str, policy: &Workspac
     if policy.weather.eq_ignore_ascii_case("block") {
         return Err("Weather is disabled by workspace policy".to_string());
     }
-    // Round to 0.01 deg (~1 km privacy preserving), query Bright Sky (DWD CC BY 4.0, no key).
-    let rlat = (lat * 100.0).round() / 100.0;
-    let rlon = (lon * 100.0).round() / 100.0;
+    // Two decimals (about 1 km) are enough for weather and tell less about the user.
     let url = format!(
-        "https://api.brightsky.dev/current_weather?lat={:.2}&lon={:.2}",
-        rlat, rlon
+        "https://api.open-meteo.com/v1/forecast?latitude={:.2}&longitude={:.2}&current=temperature_2m,weather_code,wind_speed_10m",
+        lat, lon
     );
-    let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(6))
-        .call()
-        .map_err(|e| format!("Weather service unavailable: {}", e))?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    let w = &v["weather"];
+    let v = get_json(crate::net::agent().get(&url))?;
+    let now = &v["current"];
     Ok(WeatherReport {
         location: location_label.to_string(),
-        temp_c: w["temperature"].as_f64().unwrap_or(0.0),
-        condition: w["condition"].as_str().unwrap_or("unknown").to_string(),
-        wind_kmh: w["wind_speed_10"].as_f64().unwrap_or(0.0),
-        source: "Bright Sky / DWD (CC BY 4.0)".to_string(),
+        temp_c: now["temperature_2m"].as_f64().ok_or("The weather service has no data for this place")?,
+        condition: weather_text(now["weather_code"].as_u64().unwrap_or(999)).to_string(),
+        wind_kmh: now["wind_speed_10m"].as_f64().unwrap_or(0.0),
+        source: "Open-Meteo.com (CC BY 4.0)".to_string(),
         fetched_at: Utc::now().to_rfc3339(),
     })
+}
+
+fn get_json(request: ureq::Request) -> Result<serde_json::Value, String> {
+    request
+        .timeout(std::time::Duration::from_secs(12))
+        .call()
+        .map_err(|e| format!("The weather service cannot be reached: {}", e))?
+        .into_json()
+        .map_err(|e| e.to_string())
+}
+
+/// What the WMO weather codes mean.
+fn weather_text(code: u64) -> &'static str {
+    match code {
+        0 => "clear",
+        1 => "mostly clear",
+        2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "fog",
+        51..=57 => "drizzle",
+        61..=67 => "rain",
+        71..=77 => "snow",
+        80..=82 => "showers",
+        85 | 86 => "snow showers",
+        95..=99 => "thunderstorm",
+        _ => "unknown conditions",
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Place {
+    pub name: String,
+    pub region: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// Find places called NAME.
+pub fn find_places(name: &str, policy: &WorkspacePolicy) -> Result<Vec<Place>, String> {
+    if policy.weather.eq_ignore_ascii_case("block") {
+        return Err("Weather is disabled by workspace policy".to_string());
+    }
+    let request = crate::net::agent()
+        .get("https://geocoding-api.open-meteo.com/v1/search")
+        .query("name", name.trim())
+        .query("count", "8");
+    Ok(parse_places(&get_json(request)?))
+}
+fn parse_places(v: &serde_json::Value) -> Vec<Place> {
+    let text = |p: &serde_json::Value, k: &str| p[k].as_str().unwrap_or("").to_string();
+    v["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let region: Vec<_> = [text(p, "admin1"), text(p, "country")].into_iter().filter(|s| !s.is_empty()).collect();
+            Some(Place {
+                name: p["name"].as_str()?.to_string(),
+                region: region.join(", "),
+                lat: p["latitude"].as_f64()?,
+                lon: p["longitude"].as_f64()?,
+            })
+        })
+        .collect()
 }
 
 pub struct ClipboardStore {

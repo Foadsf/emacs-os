@@ -75,31 +75,6 @@ pub fn col_to_letters(mut col: usize) -> String {
     s
 }
 
-pub fn parse_a1(a1: &str) -> Option<(usize, usize)> {
-    let s = a1.trim().to_ascii_uppercase();
-    let mut col: usize = 0;
-    let mut letters = 0;
-    let mut row_str = String::new();
-    for c in s.chars() {
-        if c.is_ascii_alphabetic() && row_str.is_empty() {
-            col = col * 26 + ((c as u8 - b'A') as usize + 1);
-            letters += 1;
-        } else if c.is_ascii_digit() {
-            row_str.push(c);
-        } else {
-            return None;
-        }
-    }
-    if letters == 0 || row_str.is_empty() {
-        return None;
-    }
-    let row: usize = row_str.parse().ok()?;
-    if row == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
-}
-
 pub fn excel_inspect(
     path: &Path,
     sheet_opt: Option<&str>,
@@ -361,11 +336,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_a1_parser_and_col_letters() {
+    fn test_col_letters() {
         assert_eq!(col_to_letters(0), "A");
         assert_eq!(col_to_letters(25), "Z");
         assert_eq!(col_to_letters(26), "AA");
-        assert_eq!(parse_a1("B12"), Some((11, 1)));
-        assert_eq!(parse_a1("AA1"), Some((0, 26)));
     }
 }

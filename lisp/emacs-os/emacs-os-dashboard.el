@@ -1,4 +1,4 @@
-;;; emacs-os-dashboard.el --- Responsive 1/2/3-Column Centered Bento Home Dashboard -*- lexical-binding: t; -*-
+;;; emacs-os-dashboard.el --- Home -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -9,330 +9,255 @@
 (require 'emacs-os-theme)
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
+(require 'emacs-os-state)
+(require 'emacs-os-files)
+(require 'emacs-os-calendar)
+(require 'emacs-os-media)
+
+(declare-function emacs-os-palette-open "emacs-os-palette")
+(declare-function emacs-os-tasks-open "emacs-os-apps")
+(declare-function emacs-os-notes-new "emacs-os-apps")
+(declare-function emacs-os-mail-open "emacs-os-mail")
+(declare-function emacs-os-accounts-open "emacs-os-accounts")
+(declare-function emacs-os-assistant-open "emacs-os-assistant")
+(declare-function emacs-os-shortcuts-open "emacs-os-keys")
+
+(defconst emacs-os-home-buffer "*Emacs OS Home*")
+
+(defvar emacs-os-weather nil "Weather report shown on Home, `loading', or the text of an error.")
 
 (defvar emacs-os-dashboard-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "g") #'emacs-os-dashboard-refresh)
-    (define-key map (kbd "f") #'emacs-os-files-open)
-    (define-key map (kbd "t") #'emacs-os-tasks-open)
-    (define-key map (kbd "n") #'emacs-os-notes-new)
-    (define-key map (kbd "c") #'emacs-os-calc-open)
-    (define-key map (kbd "w") #'emacs-os-weather-refresh)
-    (define-key map (kbd "b") #'emacs-os-browser-open)
-    (define-key map (kbd "m") #'emacs-os-mail-open)
-    (define-key map (kbd "p") #'emacs-os-pdf-open)
-    (define-key map (kbd "i") #'emacs-os-pictures-open)
-    (define-key map (kbd "u") #'emacs-os-music-open)
-    (define-key map (kbd "l") #'emacs-os-tags-open)
-    (define-key map (kbd "o") #'emacs-os-office-open)
-    (define-key map (kbd "a") #'emacs-os-assistant-open)
-    (define-key map (kbd "A") #'emacs-os-accounts-open)
-    (define-key map (kbd "s") #'emacs-os-settings-open)
-    (define-key map (kbd "x") #'emacs-os-terminal-open)
-    (define-key map (kbd "k") #'emacs-os-palette-open)
-    (define-key map (kbd "/") #'emacs-os-palette-open)
-    (define-key map (kbd "T") #'emacs-os-cycle-theme)
-    (define-key map (kbd "?") #'emacs-os-shortcuts-open)
+    (pcase-dolist (`(,key . ,command)
+                   '(("f" . emacs-os-files-open) ("t" . emacs-os-tasks-open) ("n" . emacs-os-notes-new)
+                     ("c" . emacs-os-calc-open) ("d" . emacs-os-calendar-open) ("w" . emacs-os-weather-refresh)
+                     ("b" . emacs-os-browser-open) ("m" . emacs-os-mail-open) ("p" . emacs-os-pdf-open)
+                     ("i" . emacs-os-pictures-open) ("u" . emacs-os-music-open) ("l" . emacs-os-tags-open)
+                     ("o" . emacs-os-office-open) ("a" . emacs-os-assistant-open) ("A" . emacs-os-accounts-open)
+                     ("s" . emacs-os-settings-open) ("x" . emacs-os-terminal-open) ("/" . emacs-os-palette-open)
+                     ("k" . emacs-os-palette-open) ("T" . emacs-os-cycle-theme) ("?" . emacs-os-shortcuts-open)))
+      (define-key map (kbd key) command))
     map)
-  "Keymap for the Emacs OS Home Dashboard.")
-
-(define-derived-mode emacs-os-dashboard-mode special-mode "Home"
-  "Responsive bento-grid Home Dashboard across compact, standard, and widescreen layouts."
-  (setq truncate-lines t
-        cursor-type nil)
-  (setq-local header-line-format nil)
-  (emacs-os-ui-setup-buffer))
-
-(defun emacs-os--greeting ()
-  "Return a natural time-of-day greeting."
-  (let ((hr (string-to-number (format-time-string "%H"))))
-    (cond
-     ((< hr 12) "Good morning")
-     ((< hr 18) "Good afternoon")
-     (t "Good evening"))))
-
-(defun emacs-os--pad-str (s width)
-  "Pad or truncate string S to exact display WIDTH (TUI fallback)."
-  (let ((len (string-width s)))
-    (cond
-     ((< len width) (concat s (make-string (- width len) ?\s)))
-     ((> len width) (concat (truncate-string-to-width s (max 0 (- width 1))) "…"))
-     (t s))))
-
-(defun emacs-os--build-tui-card (title body-lines width)
-  "Return crisp single-border rounded card lines of exact WIDTH for TUI frames."
-  (let* ((inner (- width 6))
-         (rule-len (max 1 (- width (string-width title) 5)))
-         (top (concat (propertize "╭─ " 'face 'emacs-os-card-border-face)
-                      (propertize title 'face 'emacs-os-card-header-face)
-                      (propertize (concat " " (make-string rule-len ?─) "╮") 'face 'emacs-os-card-border-face)))
-         (bot (propertize (concat "╰" (make-string (- width 2) ?─) "╯") 'face 'emacs-os-card-border-face)))
-    (append
-     (list top)
-     (mapcar (lambda (ln)
-               (let ((txt (if (consp ln) (car ln) ln))
-                     (fc (if (consp ln)
-                             (pcase (cdr ln)
-                               ('accent 'emacs-os-accent-face)
-                               ('amber 'emacs-os-amber-face)
-                               ('success 'emacs-os-success-face)
-                               ('muted 'emacs-os-muted-face)
-                               (_ 'emacs-os-card-face))
-                           'emacs-os-card-face)))
-                 (concat (propertize "│  " 'face 'emacs-os-card-border-face)
-                         (propertize (emacs-os--pad-str txt inner) 'face fc)
-                         (propertize "  │" 'face 'emacs-os-card-border-face))))
-             body-lines)
-     (list bot))))
-
-(defun emacs-os--insert-tui-card-pair (l-title l-lines r-title r-lines)
-  "Render a balanced 2-column (or 1-column on narrow TUI) card pair."
-  (let* ((avail (max 56 (window-body-width)))
-         (two-col (>= avail 82))
-         (w (if two-col (min 43 (max 35 (/ (- avail 8) 2))) (min 66 (- avail 4))))
-         (h (max (length l-lines) (length r-lines) 3))
-         (lp (append l-lines (make-list (max 0 (- h (length l-lines))) "")))
-         (rp (append r-lines (make-list (max 0 (- h (length r-lines))) ""))))
-    (if two-col
-        (cl-mapc (lambda (a b) (insert "  " a "  " b "\n"))
-                 (emacs-os--build-tui-card l-title lp w)
-                 (emacs-os--build-tui-card r-title rp w))
-      (dolist (ln (emacs-os--build-tui-card l-title l-lines w)) (insert "  " ln "\n"))
-      (insert "\n")
-      (dolist (ln (emacs-os--build-tui-card r-title r-lines w)) (insert "  " ln "\n")))
-    (insert "\n")))
-
-(defun emacs-os--render-svg-card-grid (cards cols container-w pad-str)
-  "Render CARDS (list of plists) in a true responsive 1/2/3-column grid inside CONTAINER-W."
-  (let* ((gap 18)
-         (card-w (/ (- container-w (* gap (max 0 (1- cols)))) cols))
-         (card-h 168)
-         (i 0))
-    (while (< i (length cards))
-      (insert pad-str)
-      (dotimes (col cols)
-        (when-let ((c (nth (+ i col) cards)))
-          (when (> col 0)
-            (insert (propertize " " 'display `(space :width (,gap)))))
-          (emacs-os-ui-insert-card-svg
-           (plist-get c :title)
-           (plist-get c :badge)
-           (plist-get c :icon)
-           (plist-get c :lines)
-           card-w card-h
-           (plist-get c :accent)
-           (plist-get c :action))))
-      (insert "\n\n")
-      (setq i (+ i cols)))))
-
-(defun emacs-os-dashboard-render ()
-  "Render the responsive centered 1/2/3-column Home Dashboard into `*Emacs OS Home*'."
-  (let ((buf (get-buffer-create "*Emacs OS Home*")))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'emacs-os-dashboard-mode)
-        (emacs-os-dashboard-mode))
-      (let* ((inhibit-read-only t)
-             (spec (emacs-os-ui-container-spec 1260))
-             (cols (plist-get spec :cols))
-             (grid-px (plist-get spec :width))
-             (pad (emacs-os-ui-pad-string (plist-get spec :pad-px)))
-             (auth (emacs-os-rpc-safe "auth.status"))
-             (active (alist-get 'active_session auth))
-             (accts (append (alist-get 'accounts auth) nil))
-             (user-name (or (alist-get 'display_name active) "Local User"))
-             (user-email (or (alist-get 'account active) "local@workspace"))
-             (tasks (emacs-os-rpc-safe "tasks.list"))
-             (mail (emacs-os-rpc-safe "mail.list"))
-             (events (emacs-os-rpc-safe "calendar.list"))
-             (tags (emacs-os-rpc-safe "tags.list"))
-             (files-res (emacs-os-rpc-safe "fs.list" '((rel_dir . ""))))
-             (files (append (alist-get 'entries files-res) nil))
-             (music (emacs-os-rpc-safe "music.status"))
-             (widgets (emacs-os-rpc-safe "widgets.get"))
-             (open-tasks (cl-remove-if (lambda (c) (equal (alist-get 'bucket c) "Done")) tasks))
-             (unread-mail (length (cl-remove-if-not (lambda (m) (alist-get 'unread m)) mail)))
-             (note-widget (cl-find-if (lambda (w) (equal (alist-get 'kind w) "note")) widgets))
-             (note-txt (or (alist-get 'note_text note-widget) "Capture quick thoughts here."))
-             (today-lines
-              (list (cons (format-time-string "%H:%M  (%a %d %b)") 'hero)
-                    (cons (if (null events)
-                              "No events scheduled today."
-                            (format "%d upcoming calendar event(s)" (length events)))
-                          'muted)
-                    (cons (format "ISO Week W%s  ·  Click to open Calendar" (format-time-string "%V")) 'muted)))
-             (task-lines
-              (if (null open-tasks)
-                  (list (cons "All caught up." 'success)
-                        (cons "Click to open Kanban board or press t." 'muted))
-                (mapcar (lambda (c) (cons (format "• %s" (alist-get 'title c)) 'normal))
-                        (seq-take open-tasks 4))))
-             (mail-lines
-              (if (null mail)
-                  (list (cons "Inbox zero." 'success)
-                        (cons "Connect Microsoft, Google, or IMAP mail." 'muted))
-                (mapcar (lambda (m)
-                          (cons (format "%s %s"
-                                        (if (alist-get 'unread m) "●" "○")
-                                        (alist-get 'subject m))
-                                (if (alist-get 'unread m) 'normal 'muted)))
-                        (seq-take mail 4))))
-             (account-lines
-              (if accts
-                  (append
-                   (list (cons (format "Active: %s" user-email) 'success))
-                   (mapcar (lambda (a)
-                             (cons (format "• %s: %s" (capitalize (alist-get 'provider a)) (alist-get 'email a)) 'normal))
-                           (seq-take accts 2))
-                   (list (cons "Isolated enclave WebView & vault active" 'muted)))
-                (list (cons (format "Enclave: %s" user-email) 'normal)
-                      (cons "Sign in with Microsoft or Google" 'amber)
-                      (cons "Runs inside Emacs OS (zero host browser)" 'muted)
-                      (cons "Click card or press A to open Sign-In" 'muted))))
-             (media-lines
-              (if (and music (member (alist-get 'state music) '("playing" "paused")))
-                  (let ((cur (alist-get 'current music)))
-                    (list (cons (or (alist-get 'title cur) "Playing Track") 'amber)
-                          (cons (or (alist-get 'artist cur) "Music Player") 'muted)
-                          (cons (format "State: %s  ·  Vol %s%%  ·  Order: %s"
-                                        (alist-get 'state music)
-                                        (alist-get 'volume music)
-                                        (alist-get 'order music))
-                                'muted)))
-                (append (mapcar (lambda (ln) (cons ln 'normal))
-                                (seq-take (split-string note-txt "\n") 3))
-                        (list (cons "Click to edit note or press u for Music" 'muted)))))
-             (files-lines
-              (if files
-                  (append
-                   (mapcar (lambda (e)
-                             (cons (format "%s %s"
-                                           (if (alist-get 'is_dir e) "▸" "·")
-                                           (alist-get 'name e))
-                                   (if (alist-get 'is_dir e) 'accent 'normal)))
-                           (seq-take files 3))
-                   (list (cons (format "%d item(s)  ·  %d tag(s) indexed" (length files) (length tags)) 'muted)))
-                (list (cons "Clean workspace enclave ready." 'normal)
-                      (cons (format "%d tag(s) indexed" (length tags)) 'muted)
-                      (cons "Click to open File Explorer & Inspector" 'muted))))
-             (cards
-              (list
-               (list :title "Today" :badge (format-time-string "W%V") :icon 'calendar
-                     :lines today-lines :accent 'accent :action #'emacs-os-calendar-open)
-               (list :title "Tasks" :badge (format "%d open" (length open-tasks)) :icon 'tasks
-                     :lines task-lines :accent 'amber :action #'emacs-os-tasks-open)
-               (list :title "Inbox" :badge (format "%d unread" unread-mail) :icon 'mail
-                     :lines mail-lines :accent 'accent :action #'emacs-os-mail-open)
-               (list :title "Account & Enclave"
-                     :badge (if accts (format "%d linked" (length accts)) "Sign In")
-                     :icon 'cloud :lines account-lines :accent (if accts 'success 'amber)
-                     :action #'emacs-os-accounts-open)
-               (list :title (if (and music (member (alist-get 'state music) '("playing" "paused"))) "Now Playing" "Quick Note")
-                     :badge (if (and music (member (alist-get 'state music) '("playing" "paused"))) "LIVE" "Note")
-                     :icon (if (and music (member (alist-get 'state music) '("playing" "paused"))) 'music 'notes)
-                     :lines media-lines :accent 'teal
-                     :action (if (and music (member (alist-get 'state music) '("playing" "paused")))
-                                 #'emacs-os-music-open
-                               #'emacs-os-dashboard-edit-note))
-               (list :title "Files & Tags" :badge (format "%d items" (length files)) :icon 'folder
-                     :lines files-lines :accent 'accent :action #'emacs-os-files-open))))
-
-        (erase-buffer)
-        (insert "\n" pad
-                (propertize (format "%s, %s" (emacs-os--greeting) user-name) 'face 'emacs-os-title-face)
-                "\n" pad
-                (propertize (format "%s  ·  ISO Week W%s  ·  %s layout\n\n"
-                                    (format-time-string "%A, %d %B %Y  ·  %H:%M")
-                                    (format-time-string "%V")
-                                    (pcase cols (3 "3-col wide") (2 "2-col standard") (_ "1-col compact")))
-                            'face 'emacs-os-muted-face))
-
-        (insert pad)
-        (emacs-os-ui-insert-spotlight-svg grid-px #'emacs-os-palette-open)
-        (insert "\n\n" pad)
-
-        (emacs-os-ui-insert-pill "Files" 'folder #'emacs-os-files-open t)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Mail" 'mail #'emacs-os-mail-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Accounts" 'cloud #'emacs-os-accounts-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "PDF Studio" 'pdf #'emacs-os-pdf-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Office" 'office #'emacs-os-office-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Pictures" 'image #'emacs-os-pictures-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Music" 'music #'emacs-os-music-open)
-        (insert " ")
-        (emacs-os-ui-insert-pill "New Note" 'notes #'emacs-os-notes-new)
-        (insert "\n\n")
-
-        (if (emacs-os-svg-available-p)
-            (emacs-os--render-svg-card-grid cards cols grid-px pad)
-          (emacs-os--insert-tui-card-pair
-           "Today" today-lines
-           (format "Tasks (%d open)" (length open-tasks)) task-lines)
-          (emacs-os--insert-tui-card-pair
-           (format "Inbox (%d unread)" unread-mail) mail-lines
-           "Account & Enclave" account-lines))
-
-        (insert pad)
-        (dolist (it `(("A" "Sign In / Accounts" ,#'emacs-os-accounts-open)
-                      ("F1" "Shortcuts" ,#'emacs-os-shortcuts-open)
-                      ("Ctrl+B" "Sidebar" ,#'emacs-os-sidebar-toggle)
-                      ("T" ,(format "Theme: %s" emacs-os-current-theme) ,#'emacs-os-cycle-theme)
-                      ("w" "Weather" ,#'emacs-os-weather-refresh)
-                      ("a" "Assistant" ,#'emacs-os-assistant-open)))
-          (pcase-let ((`(,key ,label ,fn) it))
-            (emacs-os-ui-insert-pill label nil fn nil key)
-            (insert " ")))
-        (insert "\n")
-        (goto-char (point-min))))
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))
-    buf))
+  "Keys of Home.")
 
 (defun emacs-os-dashboard-open ()
-  "Switch to the Emacs OS Home Dashboard."
+  "Show Home."
   (interactive)
-  (emacs-os-ui-clear-workspace)
-  (emacs-os-ui-register-responsive "*Emacs OS Home*" #'emacs-os-dashboard-render)
-  (let ((buf (emacs-os-dashboard-render)))
-    (switch-to-buffer buf)
-    (when (fboundp 'emacs-os-sidebar-refresh)
-      (emacs-os-sidebar-refresh))))
+  (emacs-os-ui-show emacs-os-home-buffer #'emacs-os-dashboard--fill
+                    :keymap emacs-os-dashboard-mode-map :max-width 176)
+  (when (and (null emacs-os-weather) (emacs-os-state-get 'weather-place))
+    (emacs-os-weather-refresh)))
+
+(defun emacs-os-dashboard-render ()
+  "Fill Home and return its buffer."
+  (let ((buf (emacs-os-ui--setup-view emacs-os-home-buffer #'emacs-os-dashboard--fill nil)))
+    (emacs-os-ui-render buf)
+    buf))
 
 (defun emacs-os-dashboard-refresh ()
-  "Refresh all live widgets on the Home Dashboard."
+  "Fill Home again."
   (interactive)
-  (emacs-os-dashboard-render)
-  (message "Dashboard refreshed."))
+  (emacs-os-dashboard-render))
+
+(defun emacs-os--greeting ()
+  "Return a greeting for this time of the day."
+  (let ((hour (string-to-number (format-time-string "%H"))))
+    (cond ((< hour 5) "Good night") ((< hour 12) "Good morning") ((< hour 18) "Good afternoon") (t "Good evening"))))
+
+(defun emacs-os-dashboard--insert-search ()
+  "Insert the search field."
+  (let ((text "Search files, apps and commands") (width (min 100 (1- (emacs-os-ui-window-width)))))
+    (insert
+     (if (emacs-os-svg-available-p)
+         (let ((w (floor (* width emacs-os-ui--unit))))
+           (emacs-os-ui-button
+            text #'emacs-os-palette-open 'pointer 'hand 'help-echo "Ctrl+K"
+            'display
+            (emacs-os-ui-svg
+             w 42
+             (concat (format "<rect x='0.75' y='0.75' width='%s' height='40.5' rx='10' fill='%s' stroke='%s'/>"
+                             (- w 1.5) (emacs-os-color 'surface) (emacs-os-color 'border))
+                     (emacs-os-ui--svg-icon 'search 13 12 18 (emacs-os-color 'amber))
+                     (emacs-os-ui--svg-text 42 26 text 13 (emacs-os-color 'muted))
+                     (emacs-os-ui--svg-text (- w 14) 26 "Ctrl+K" 11.5 (emacs-os-color 'muted) nil "end")))))
+       (emacs-os-ui-button (concat " " (string-pad (emacs-os-ui-truncate text (- width 10)) (- width 9)) "Ctrl+K ")
+                           #'emacs-os-palette-open 'face 'emacs-os-search-face))
+     "\n\n")))
+
+(defun emacs-os-dashboard--problem (err)
+  "Return card lines that say that ERR happened."
+  (list (cons "This could not be loaded." 'danger) (cons (emacs-os-error-text err) 'muted)))
+
+(defmacro emacs-os-dashboard--lines (&rest body)
+  "Return the card lines from BODY, or the problem it ran into."
+  (declare (indent 0))
+  `(condition-case err (progn ,@body)
+     (emacs-os-locked (signal 'emacs-os-locked nil))
+     (emacs-os-rpc-error (emacs-os-dashboard--problem err))))
+
+(defun emacs-os-dashboard--today ()
+  "Return the card about today."
+  (let ((today (format-time-string "%F")) (count 0))
+    (list :title "Today" :icon 'calendar :accent 'accent :action #'emacs-os-calendar-open
+          :lines (emacs-os-dashboard--lines
+                   (let* ((events (emacs-os-calendar--load))
+                          (now (seq-filter (lambda (e) (equal (emacs-os-calendar--local-day (alist-get 'start_iso e)) today)) events))
+                          (next (seq-find (lambda (e) (string-greaterp (emacs-os-calendar--local-day (alist-get 'start_iso e)) today)) events)))
+                     (setq count (length now))
+                     (append (list (cons (format-time-string "%a %d %b") 'hero))
+                             (mapcar (lambda (e) (cons (format "%s  %s" (emacs-os-calendar--span e) (alist-get 'title e)) 'normal))
+                                     (seq-take now 2))
+                             (unless now (list (cons "Nothing planned today" 'muted)))
+                             (and next (list (cons (format "Next: %s, %s" (alist-get 'title next) (emacs-os-ui-when (emacs-os-calendar--local-day (alist-get 'start_iso next))))
+                                                   'muted))))))
+          :badge (if (> count 0) (format (if (= count 1) "%d event" "%d events") count) (format-time-string "Week %V")))))
+
+(defun emacs-os-dashboard--tasks ()
+  "Return the card about tasks."
+  (let ((open nil))
+    (list :title "Tasks" :icon 'tasks :accent 'amber :action #'emacs-os-tasks-open
+          :lines (emacs-os-dashboard--lines
+                   (setq open (seq-remove (lambda (c) (equal (alist-get 'bucket c) "Done")) (emacs-os-rpc "tasks.list")))
+                   (if open (mapcar (lambda (c) (cons (alist-get 'title c) 'normal)) (seq-take open 4))
+                     (list (cons "All tasks are done." 'success))))
+          :badge (and open (format "%d open" (length open))))))
+
+(defun emacs-os-dashboard--mail ()
+  "Return the card about mail."
+  (let ((unread 0))
+    (list :title "Mail" :icon 'mail :accent 'accent :action #'emacs-os-mail-open
+          :lines (emacs-os-dashboard--lines
+                   (let ((inbox (emacs-os-rpc "mail.list" '((folder . "Inbox")))))
+                     (setq unread (seq-count (lambda (m) (alist-get 'unread m)) inbox))
+                     (if inbox
+                         (mapcar (lambda (m) (cons (concat (if (alist-get 'unread m) "● " "") (alist-get 'subject m))
+                                                   (if (alist-get 'unread m) 'normal 'muted)))
+                                 (seq-take inbox 4))
+                       (list (cons "No messages in the Inbox" 'muted)))))
+          :badge (and (> unread 0) (format "%d unread" unread)))))
+
+(defun emacs-os-dashboard--files ()
+  "Return the card about files."
+  (let ((count nil))
+    (list :title "Files" :icon 'folder :accent 'accent :action #'emacs-os-files-open
+          :lines (emacs-os-dashboard--lines
+                   (let ((files (alist-get 'entries (emacs-os-rpc "fs.list" '((rel_dir . ""))))))
+                     (setq count (length files))
+                     (if files
+                         (mapcar (lambda (e) (cons (alist-get 'name e) 'normal))
+                                 (seq-take (sort (copy-sequence files)
+                                                 (lambda (a b) (string-greaterp (alist-get 'modified a) (alist-get 'modified b))))
+                                           4))
+                       (list (cons "No files yet" 'muted)))))
+          :badge (and count (format (if (= count 1) "%d item" "%d items") count)))))
+
+(defun emacs-os-dashboard--weather ()
+  "Return the card about the weather."
+  (let ((place (emacs-os-state-get 'weather-place)))
+    (list :title "Weather" :icon 'weather :accent 'teal
+          :action (if place #'emacs-os-weather-refresh #'emacs-os-weather-set-place)
+          :badge (and place (alist-get 'name place))
+          :lines (cond ((null place) (list (cons "Choose a place to see its weather." 'muted)))
+                       ((stringp emacs-os-weather) (list (cons "Not available" 'warning) (cons emacs-os-weather 'muted)))
+                       ((consp emacs-os-weather)
+                        (list (cons (format "%.0f °C" (alist-get 'temp_c emacs-os-weather)) 'hero)
+                              (cons (format "%s, wind %.0f km/h" (upcase-initials (alist-get 'condition emacs-os-weather)) (alist-get 'wind_kmh emacs-os-weather)) 'normal)
+                              (cons (format "%s, %s" (emacs-os-ui-when (alist-get 'fetched_at emacs-os-weather)) (alist-get 'source emacs-os-weather)) 'muted)))
+                       (t (list (cons "Loading..." 'muted)))))))
+
+(defun emacs-os-dashboard--note ()
+  "Return the card with the note, or with the music that plays."
+  (if (member (alist-get 'state emacs-os-music-status) '("playing" "paused"))
+      (let ((track (alist-get 'current emacs-os-music-status)))
+        (list :title "Music" :icon 'music :accent 'coral :action #'emacs-os-music-open
+              :badge (capitalize (alist-get 'state emacs-os-music-status))
+              :lines (list (cons (or (alist-get 'title track) "Track") 'amber) (cons (or (alist-get 'artist track) "") 'muted))))
+    (list :title "Quick note" :icon 'notes :accent 'teal :action #'emacs-os-dashboard-edit-note
+          :lines (emacs-os-dashboard--lines
+                   (let ((text (string-trim (or (alist-get 'note_text (emacs-os-dashboard--note-widget)) ""))))
+                     (if (string-empty-p text) (list (cons "Write something down here." 'muted))
+                       (mapcar (lambda (line) (cons line 'normal)) (seq-take (emacs-os-dashboard--wrap text) 4))))))))
+
+(defun emacs-os-dashboard--wrap (text)
+  "Return TEXT as lines short enough for a card."
+  (with-temp-buffer
+    (insert text)
+    (let ((fill-column 44)) (fill-region (point-min) (point-max)))
+    (split-string (buffer-string) "\n" t)))
+
+(defun emacs-os-dashboard--note-widget ()
+  "Return the stored note."
+  (seq-find (lambda (w) (equal (alist-get 'kind w) "note")) (emacs-os-rpc "widgets.get")))
+
+(defun emacs-os-dashboard--fill ()
+  "Fill Home."
+  (let* ((active (alist-get 'active (emacs-os-rpc "session.status"))) (name (alist-get 'display_name active)))
+    (when (alist-get 'locked active) (signal 'emacs-os-locked nil))
+    (insert "\n" (propertize (if (member name '(nil "Local User")) (emacs-os--greeting) (format "%s, %s" (emacs-os--greeting) name))
+                             'face 'emacs-os-title-face)
+            "\n" (propertize (format-time-string "%A, %d %B %Y, week %V") 'face 'emacs-os-muted-face) "\n\n")
+    (emacs-os-dashboard--insert-search)
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "New note" 'notes #'emacs-os-notes-new :key "n")
+     (emacs-os-ui-pill "Files" 'folder #'emacs-os-files-open :key "f")
+     (emacs-os-ui-pill "Mail" 'mail #'emacs-os-mail-open :key "m")
+     (emacs-os-ui-pill "Assistant" 'assistant #'emacs-os-assistant-open :key "a")
+     (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open :key "A")
+     (emacs-os-ui-pill "Shortcuts" 'keyboard #'emacs-os-shortcuts-open :key "F1"))
+    (insert "\n")
+    (emacs-os-ui-insert-cards
+     (list (emacs-os-dashboard--today) (emacs-os-dashboard--tasks) (emacs-os-dashboard--mail)
+           (emacs-os-dashboard--files) (emacs-os-dashboard--weather) (emacs-os-dashboard--note))
+     40 3)))
 
 (defun emacs-os-dashboard-edit-note ()
-  "Edit the Dashboard Quick Note widget."
+  "Edit the quick note."
   (interactive)
-  (let* ((widgets (emacs-os-rpc-safe "widgets.get"))
-         (note-w (cl-find-if (lambda (w) (equal (alist-get 'kind w) "note")) widgets))
-         (cur (or (alist-get 'note_text note-w) ""))
-         (updated (read-string "Quick Note: " cur)))
-    (when note-w
-      (setf (alist-get 'note_text note-w) updated)
-      (emacs-os-rpc-safe "widgets.save" `((widgets . ,(vconcat widgets)))))
+  (let* ((widgets (emacs-os-rpc "widgets.get"))
+         (note (seq-find (lambda (w) (equal (alist-get 'kind w) "note")) widgets))
+         (text (read-string "Quick note: " (alist-get 'note_text note))))
+    (if note
+        (setf (alist-get 'note_text note) text)
+      (push `((id . "w-note") (kind . "note") (title . "Quick note") (enabled . t) (order . 5) (note_text . ,text)) widgets))
+    ;; The list came with nil for null and false; send only what is set.
+    (emacs-os-rpc "widgets.save"
+                  `((widgets . ,(vconcat (mapcar (lambda (w)
+                                                   (append (seq-filter #'cdr (seq-remove (lambda (c) (eq (car c) 'enabled)) w))
+                                                           `((enabled . ,(if (alist-get 'enabled w) t :false)))))
+                                                 widgets)))))
     (emacs-os-dashboard-render)))
 
-(defun emacs-os-weather-refresh ()
-  "Fetch live local weather (Open-Meteo, no API key) and display it cleanly."
+;; Weather
+
+(defun emacs-os-weather-set-place ()
+  "Choose the place for the weather."
   (interactive)
-  (let* ((city (read-string "Weather city (e.g. Amsterdam, London, Tokyo): " "Amsterdam"))
-         (res (condition-case err
-                  (emacs-os-rpc "weather.fetch" `((city . ,city)))
-                (error (list (cons 'error (error-message-string err)))))))
-    (if-let ((e (alist-get 'error res)))
-        (message "Weather unavailable: %s" e)
-      (message "Weather in %s: %s°C, %s (wind %s km/h)"
-               (alist-get 'city res)
-               (alist-get 'temperature_c res)
-               (alist-get 'condition res)
-               (alist-get 'wind_kmh res)))))
+  (when-let* ((name (emacs-os-ui-read "Weather for (town): " (alist-get 'name (emacs-os-state-get 'weather-place)))))
+    (emacs-os-ui-async
+     (format "Looking for %s" name) "widgets.places" `((name . ,name))
+     (lambda (places)
+       (if (null places)
+           (message "No place called %s was found." name)
+         (let ((place (if (cdr places)
+                          (emacs-os-ui-choose "Which one? " (mapcar (lambda (p) (cons (format "%s, %s" (alist-get 'name p) (alist-get 'region p)) p)) places))
+                        (car places))))
+           (emacs-os-state-put 'weather-place place)
+           (setq emacs-os-weather nil)
+           (emacs-os-weather-refresh)))))))
+
+(defun emacs-os-weather-refresh ()
+  "Get the weather."
+  (interactive)
+  (let ((place (emacs-os-state-get 'weather-place)))
+    (if (null place)
+        (emacs-os-weather-set-place)
+      (setq emacs-os-weather 'loading)
+      (cl-flet ((finish (result)
+                  (setq emacs-os-weather result)
+                  (when (get-buffer-window emacs-os-home-buffer) (emacs-os-ui-render emacs-os-home-buffer))))
+        (emacs-os-rpc-async "widgets.weather"
+                            `((lat . ,(alist-get 'lat place)) (lon . ,(alist-get 'lon place)) (location . ,(alist-get 'name place)))
+                            #'finish #'finish)))))
 
 (provide 'emacs-os-dashboard)
 ;;; emacs-os-dashboard.el ends here

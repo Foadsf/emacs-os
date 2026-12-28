@@ -6,21 +6,25 @@ Every GitHub Release ships dedicated single-file monolithic portable binaries fo
 
 ## Capabilities
 
-- **Unified Aesthetic GUI + TUI Shell (`lisp/emacs-os/`):**
-  - Four curated semantic palettes (**Obsidian Dark**, **Alabaster Light**, **Nordic Slate**, **High Contrast**), warm **Night Light** filter, and live display scaling (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
-  - Intuitive **Windows 10 & Apple macOS** shortcuts out of the box (`Ctrl/Cmd+C/X/V/A/Z`, `Ctrl+Y`/`Cmd+Shift+Z` Redo, `Ctrl/Cmd+S/O/N/W/T/F/P/,/Q`, `Ctrl+H` Replace, `Ctrl/Cmd+K` Spotlight Command Palette with vertical fuzzy completion, `Esc` cancel, `F1` Shortcuts, `F11`/`Cmd+Ctrl+F` Fullscreen, `delete-selection-mode`, right-click context menus, smooth scrolling), plus 1-click toggle to classic **Emacs** or **Modal** bindings.
-  - **8 Virtual Desktops** (`Alt+1..8`), top workspace bar with ISO week & live clock, window tiling presets (halves, thirds, 2x2 quarters, maximize, layout undo), and `Ctrl+Tab` quick switcher.
-  - **Home Dashboard with 7 Live Widgets:** Clock & ISO Week, Calendar & Agenda, Weather (Bright Sky / DWD CC BY 4.0, 0.01 deg privacy rounding), Kanban Tasks, Mail, persistent Quick Note, and workspace-scoped System Telemetry.
-- **Everyday Productivity Suite ("never leave"):**
-  - **Visual File Explorer + Quick Look:** multi-select, non-destructive copy/move, rename & all-or-nothing bulk rename, 30-step Undo journal, safe ZIP compress/extract (zip-slip & size-bomb protected), Recycle Bin with restore.
-  - **SQLite FTS5 BM25 Unified Search:** instant lexical indexing across plain text, code, Org/Markdown, and Office `.docx`/`.xlsx`/`.pptx` XML with `ext:` and `after:` filters.
-  - **Kanban Tasks Board**, **Notes with Sealed Crash Recovery**, **Mail & ISO-Week Calendar**, **Web Browser & Added HTTPS Web Apps** (native WebView xwidgets in GUI when compiled, `eww` in TUI), **Interactive Terminal**, **Scientific Calculator & Engineering Unit Converter** (locale-aware numbers, length/area/volume/pressure/temperature/current density/roughness), **Smart Clipboard History** (25 entries, pin/delete/clear, in-memory only), **Action Center** (grouped alerts + Focus Assist), **Task Manager**, **Redacted Diagnostics Viewer**, **Portable FLOSS App Store** (HTTPS + SHA-256 verified), and **Natural-Language Assistant Drawer** (`Ctrl+Alt+C`) with mandatory Preview-Before-Write confirmation.
-- **Zero-Dependency Embedded Rust Daemon & Portable Enclave (`emacs-os/daemon/`):**
-  - Loopback JSON-RPC 2.0 on an ephemeral port secured by a per-launch 256-bit token and strict loopback `Host` header check; automatically terminates if the parent Emacs process exits.
-  - Per-user isolated enclaves (`users/<slot>/`) with lock screen, fast user switching, ephemeral zero-trace wipe on sign-out, optional `policy.json`, and GitHub Releases self-update checks.
-- **Surgical GNU Emacs 30 Fork (`src/emacs_os_core.c`):**
-  - Keeps upstream C changes minimal for clean rebasing against `emacs-mirror/emacs`.
-  - Adds `--print-version`, `(emacs-os-version)`, and `(emacs-os-runtime-info)` at the C level while preserving standard `-Q` and `--batch` behavior.
+- **One shell in a window and in a terminal (`lisp/emacs-os/`).** Every view follows the size of its window: the rail shows names or only icons, columns appear where there is room, and panes sit side by side or replace each other.
+  - Four themes (Obsidian, Alabaster, Nordic, High contrast), Night Light, and scaling with `Ctrl+=`, `Ctrl+-` and `Ctrl+0`.
+  - The shortcuts of Windows and macOS (`Ctrl/Cmd+C/X/V/A/Z/Y/S/O/N/W/F`, `Ctrl+K` to search files, apps and commands, `Esc` to cancel). `F1` lists them all. Emacs and Vi keys can be chosen in Settings.
+  - Up to 8 desktops (`Alt+1` to `Alt+8`) and window arrangements (halves, thirds, quarters).
+- **Everyday work.**
+  - **Files:** two panes, tags, copy, move, rename one or many, undo, ZIP archives, and a Recycle Bin.
+  - **Search** in the text of files, including Word, Excel and PowerPoint documents.
+  - **Mail** (Microsoft, Google, or any IMAP/SMTP server), **Calendar** with week numbers and `.ics` import, **Tasks** on a board, and **Notes** that survive a crash.
+  - **PDF:** pages are drawn by the built-in renderer; rotate, reorder, extract and merge them. **Pictures:** crop, rotate, resize and convert; in a terminal they are drawn with colored half blocks. **Music**, **Office** documents to read, and **archives**.
+  - **Web** pages in windows of Emacs OS, as text in a terminal. **Terminal**, **Calculator** with units, clipboard history, notifications, Task Manager, and a catalog of portable free programs that are checked against their SHA-256 sums.
+  - An **assistant** that understands simple requests without any server, and asks before it changes anything.
+- **A service in Rust (`emacs-os/daemon/`)** does everything that takes time, so that the shell stays responsive. It listens on a loopback port with a new 256-bit token for every start, keeps a folder per account, and ends with Emacs. The weather comes from [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), for a place that you choose, and only then.
+- **GNU Emacs 30 with few changes in C** (`src/emacs_os_core.c`, and 24-bit color in the Windows console), so that new versions of Emacs can be merged. `emacs -Q` and `--batch` work as usual.
+
+### Known limits
+
+- On Windows, the terminal inside Emacs OS runs a shell without a console: commands work, but full-screen programs such as `vim` do not.
+- Signing in to Microsoft uses the public client ID of Microsoft's own command line tools. Organizations can block it; Accounts accepts a client ID of your own. Google always needs your own client ID for Drive, Mail and Calendar.
+- The PIN keeps people from the open workspace. It does not encrypt the files.
 
 ## Quick Start
 
@@ -29,8 +33,8 @@ Download the single portable binary for your platform from [Releases](https://gi
 ```bash
 # Linux / macOS
 chmod +x emacs-os-<version>-linux-x86_64
-./emacs-os-<version>-linux-x86_64          # Auto-selects GUI or TUI
-./emacs-os-<version>-linux-x86_64 --tui    # Force rich 24-bit TUI
+./emacs-os-<version>-linux-x86_64          # A window, or the terminal without a display
+./emacs-os-<version>-linux-x86_64 --tui    # Force the terminal version
 ./emacs-os-<version>-linux-x86_64 --selftest
 ```
 
@@ -49,6 +53,7 @@ Full MBSE decomposition, JSON-RPC interface specification, MoSCoW prioritization
 # 1. Run Rust daemon + launcher tests & hygiene gate
 cargo test --manifest-path emacs-os/Cargo.toml
 python3 emacs-os/tests/test_repo_hygiene.py
+python3 emacs-os/tests/test_ui_contract.py
 
 # 2. Build GNU Emacs 30 fork and run ERT integration tests
 ./autogen.sh && ./configure --prefix="$PWD/dist/prefix" --with-sqlite3 --with-gnutls --without-native-compilation

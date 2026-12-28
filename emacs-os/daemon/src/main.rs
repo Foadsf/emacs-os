@@ -2,18 +2,18 @@ mod apps;
 mod archive;
 mod assistant;
 mod calc;
+mod calendar;
 mod cloud;
 mod enclave;
 mod mail;
 mod metadata;
 mod music;
+mod net;
 mod oauth;
 mod office;
 mod pdf;
 mod pictures;
 mod productivity;
-mod protocols;
-mod pty;
 mod search;
 mod tags;
 mod webview;
@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,11 +38,9 @@ struct DaemonState {
     diagnostics: productivity::DiagnosticsLog,
     apps: apps::AppSupervisor,
     assistant: assistant::AssistantEngine,
-    protocols: protocols::ProtocolHub,
     oauth: oauth::OAuthManager,
     webview: webview::WebViewManager,
     auth_webviews: HashMap<String, String>,
-    terminals: pty::TerminalManager,
     pictures: pictures::PictureStudio,
     pdfs: pdf::PdfStudio,
     music: music::MusicPlayer,
@@ -187,11 +185,9 @@ fn init_state(root: PathBuf) -> Result<DaemonState, String> {
         diagnostics,
         apps,
         assistant: assistant::AssistantEngine::new(),
-        protocols: protocols::ProtocolHub::new(),
         oauth: oauth::OAuthManager::new(),
         webview: webview::WebViewManager::new(),
         auth_webviews: HashMap::new(),
-        terminals: pty::TerminalManager::new(),
         pictures: pictures::PictureStudio::new(),
         pdfs: pdf::PdfStudio::new(),
         music: music::MusicPlayer::new(),
@@ -221,32 +217,32 @@ fn run_selftest(root: &PathBuf) -> Result<String, String> {
     .to_string())
 }
 
+/// Exit together with Emacs, however it ends.
+#[cfg(unix)]
 fn watchdog_loop(ppid: u32) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        if !is_pid_alive(ppid) {
+        // Signal 0 only checks that the process exists.
+        let gone = unsafe { libc::kill(ppid as i32, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
             std::process::exit(0);
         }
     }
 }
 
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{}", pid)).exists()
-        || std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(true)
-}
-
 #[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
-        .unwrap_or(true)
+fn watchdog_loop(ppid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, ppid);
+        if !parent.is_null() {
+            WaitForSingleObject(parent, INFINITE);
+            CloseHandle(parent);
+        }
+    }
+    std::process::exit(0);
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
@@ -295,7 +291,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         return;
     }
 
-    let expected_token = state.lock().unwrap().token.clone();
+    let expected_token = lock(&state).token.clone();
     if provided_token != expected_token {
         write_http(&mut stream, 401, &json!({"error": "Unauthorized"}).to_string());
         return;
@@ -352,9 +348,202 @@ fn write_http(stream: &mut TcpStream, status: u16, body: &str) {
     let _ = stream.flush();
 }
 
+type RpcResult = Result<Value, (i32, String)>;
+
+fn lock(state: &Mutex<DaemonState>) -> MutexGuard<'_, DaemonState> {
+    // A request that panicked must not take all later ones down with it.
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
 fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, id: Value) -> RpcResponse {
-    let mut st = state.lock().unwrap();
-    let res: Result<Value, (i32, String)> = match method {
+    let run = || match dispatch_network(state, method, params) {
+        Some(res) => res,
+        None => {
+            let mut st = lock(state);
+            let _stores = net::lock_stores();
+            dispatch_state(&mut st, method, params)
+        }
+    };
+    // A damaged file can trip an assertion in one of the format libraries.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+        .unwrap_or_else(|_| Err((-32603, format!("Internal error in {}", method))));
+    if let Err((code, message)) = &res {
+        if *code != -32002 {
+            lock(state).diagnostics.record("error", method, message);
+        }
+    }
+    let (result, error) = match res {
+        Ok(v) => (Some(v), None),
+        Err((code, message)) => (None, Some(RpcError { code, message })),
+    };
+    RpcResponse { jsonrpc: "2.0", id, result, error }
+}
+
+/// Methods that wait for a server.  They take the state lock only to collect
+/// what they need, so that the rest of the application stays responsive.
+/// Returns None for all other methods.
+fn dispatch_network(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value) -> Option<RpcResult> {
+    let text = |key: &str| params[key].as_str().unwrap_or("");
+    let provider = params["provider"].as_str().unwrap_or("microsoft");
+    let eps = cloud::ApiEndpoints::default();
+    let account = || -> Result<(oauth::ProviderConfig, PathBuf), String> {
+        let st = lock(state);
+        Ok((st.oauth.resolve_provider(&st.enclave.data_root, provider)?, st.enclave.active_meta_dir()?))
+    };
+    let user_path = |rel: &str| lock(state).enclave.resolve_user_path(rel);
+    let meta_dir = || lock(state).enclave.active_meta_dir();
+    let mail_account = |meta: &std::path::Path| -> Result<mail::MailAccount, String> {
+        let _stores = net::store_guard(meta)?;
+        let id = text("account_id");
+        mail::load_accounts(meta)
+            .into_iter()
+            .find(|a| a.id == id || a.email == id)
+            .ok_or_else(|| "This mail account does not exist any more".to_string())
+    };
+    let confirmed = params["confirmed"].as_bool().unwrap_or(false);
+
+    let (code, res): (i32, Result<Value, String>) = match method {
+        "system.update.check" => (
+            -32030,
+            apps::check_github_update(params["repo"].as_str().unwrap_or("Foadsf/emacs-os"), VERSION),
+        ),
+        "system.update.stage" => {
+            let root = lock(state).enclave.data_root.clone();
+            (-32033, apps::stage_verified_update(&root, text("binary_url"), text("sums_url"), text("asset_name")))
+        }
+        "auth.oauth.start_device" => (
+            -32061,
+            account().and_then(|(cfg, meta)| {
+                let oauth = lock(state).oauth.clone();
+                oauth.start_device_login(cfg, meta).map(|f| json!(f))
+            }),
+        ),
+        "auth.oauth.poll" => {
+            let oauth = lock(state).oauth.clone();
+            (-32062, oauth.poll_flow(text("flow_id")).map(|(flow, tok)| finish_poll(state, params, flow, tok)))
+        }
+        "cloud.sync_all" => (
+            -32063,
+            account().and_then(|(cfg, meta)| cloud::sync_all(&cfg, &meta, &eps).map(|r| json!(r))),
+        ),
+        "cloud.drive.list" => (
+            -32064,
+            account().and_then(|(cfg, meta)| {
+                cloud::list_drive(&cfg, &meta, params["folder_id"].as_str(), &eps).map(|items| json!(items))
+            }),
+        ),
+        "cloud.drive.download" => (
+            -32065,
+            account().and_then(|(cfg, meta)| {
+                let dst = user_path(text("dest_rel"))?;
+                let n = cloud::download_drive_file(&cfg, &meta, text("item_id"), &dst, &eps)?;
+                Ok(json!({"saved": text("dest_rel"), "bytes": n}))
+            }),
+        ),
+        "cloud.drive.upload" => (
+            -32066,
+            account().and_then(|(cfg, meta)| {
+                let rel = text("rel_path");
+                let src = user_path(rel)?;
+                let name = params["remote_name"].as_str().unwrap_or(rel);
+                let rid = cloud::upload_drive_file(&cfg, &meta, &src, name, &eps)?;
+                Ok(json!({"uploaded": true, "remote_id": rid}))
+            }),
+        ),
+        "cloud.mail.send" | "mail.send_smtp" if !confirmed => {
+            (-32010, Err("Mail is only sent after the user confirmed it".into()))
+        }
+        "cloud.mail.send" => (
+            -32067,
+            account().and_then(|(cfg, meta)| {
+                let from = oauth::load_vault(&meta).get(provider).map(|t| t.email.clone()).unwrap_or_default();
+                mail::send_draft(&meta, text("id"), &from, |msg| {
+                    cloud::send_mail(&cfg, &meta, &mail::build_mime(&meta, &from, msg)?, &eps)
+                })?;
+                Ok(json!({"sent": true}))
+            }),
+        ),
+        "mail.send_smtp" => (
+            -32067,
+            meta_dir().and_then(|meta| {
+                let acc = mail_account(&meta)?;
+                mail::send_draft(&meta, text("id"), &acc.email, |msg| {
+                    mail::send_smtp(&meta, &acc, text("password"), msg)
+                })?;
+                Ok(json!({"sent": true}))
+            }),
+        ),
+        "mail.sync_imap" => (
+            -32068,
+            meta_dir().and_then(|meta| {
+                let acc = mail_account(&meta)?;
+                let limit = params["limit"].as_u64().unwrap_or(25) as usize;
+                let n = mail::sync_imap_inbox(&meta, &acc, text("password"), limit)?;
+                Ok(json!({"imported": n}))
+            }),
+        ),
+        "widgets.weather" => {
+            let policy = productivity::load_policy(&lock(state).enclave.data_root);
+            let lat = params["lat"].as_f64().unwrap_or(52.37);
+            let lon = params["lon"].as_f64().unwrap_or(4.90);
+            let place = params["location"].as_str().unwrap_or("Amsterdam");
+            (-32010, productivity::fetch_weather(lat, lon, place, &policy).map(|w| json!(w)))
+        }
+        "widgets.places" => {
+            let policy = productivity::load_policy(&lock(state).enclave.data_root);
+            (-32010, productivity::find_places(text("name"), &policy).map(|p| json!(p)))
+        }
+        "apps.install" => {
+            let root = lock(state).apps.apps_root.clone();
+            (-32031, apps::install(&root, text("app_id"), apps::GITHUB_API).map(|r| json!(r)))
+        }
+        "assistant.query" => {
+            let reply = lock(state).assistant.handle_query(text("query"));
+            // Only a query that nothing built in answers goes to the model.
+            let reply = if reply.unanswered { assistant::ask_model(text("query")).unwrap_or(reply) } else { reply };
+            (-32000, Ok(json!(reply)))
+        }
+        _ => return None,
+    };
+    Some(res.map_err(|e| if e == "SESSION_LOCKED" { map_lock_err(e) } else { (code, e) }))
+}
+
+/// Act on a sign-in that has ended: activate the account, put its window away.
+fn finish_poll(
+    state: &Mutex<DaemonState>,
+    params: &Value,
+    flow: oauth::FlowStatus,
+    token: Option<oauth::StoredToken>,
+) -> Value {
+    let mut st = lock(state);
+    let fid = flow.flow_id.clone();
+    if let Some(tok) = token {
+        if let Some(wid) = st.auth_webviews.remove(&fid) {
+            st.webview.park_or_close(&wid);
+        }
+        let remember = params["remember"].as_bool().unwrap_or(false);
+        if st.enclave.signin(&tok.email, Some(&tok.display_name), remember).is_ok() {
+            if let Ok(meta) = st.enclave.active_meta_dir() {
+                let _stores = net::lock_stores();
+                let mut v = oauth::load_vault(&meta);
+                v.insert(tok.provider.clone(), tok);
+                let _ = oauth::save_vault(&meta, &v);
+            }
+        }
+    } else if matches!(flow.state.as_str(), "error" | "expired" | "cancelled") {
+        if let Some(wid) = st.auth_webviews.remove(&fid) {
+            st.webview.close(&wid);
+        }
+    }
+    json!(flow)
+}
+
+fn dispatch_state(st: &mut DaemonState, method: &str, params: &Value) -> RpcResult {
+    match method {
         "system.health" => Ok(json!({
             "ok": true,
             "version": VERSION,
@@ -383,38 +572,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             st.diagnostics.clear();
             Ok(json!({"cleared": true}))
         }
-        "system.update.check" => {
-            let repo = params["repo"].as_str().unwrap_or("Foadsf/emacs-os");
-            apps::check_github_update(repo, VERSION).map_err(|e| (-32030, e))
-        }
-        "system.update.stage" => {
-            let bin_url = params["binary_url"].as_str().unwrap_or("");
-            let sums_url = params["sums_url"].as_str().unwrap_or("");
-            let asset = params["asset_name"].as_str().unwrap_or("");
-            let root = st.enclave.data_root.clone();
-            apps::stage_verified_update(&root, bin_url, sums_url, asset).map_err(|e| (-32033, e))
-        }
-
         // OAuth2 PKCE, Mail, Calendar/ICS, Cloud Sync
-        "auth.pkce.start" => {
-            let provider = params["provider"].as_str().unwrap_or("oidc");
-            let endpoint = params["auth_endpoint"].as_str().unwrap_or("");
-            let client_id = params["client_id"].as_str().unwrap_or("");
-            let redirect_uri = params["redirect_uri"].as_str().unwrap_or("http://127.0.0.1:8765/callback");
-            let scope = params["scope"].as_str().unwrap_or("openid email profile");
-            st.protocols
-                .start_pkce(provider, endpoint, client_id, redirect_uri, scope)
-                .map(|c| json!(c))
-                .map_err(|e| (-32602, e))
-        }
-        "auth.pkce.consume" => {
-            let state = params["state"].as_str().unwrap_or("");
-            st.protocols
-                .consume_pkce(state)
-                .map(|c| json!(c))
-                .map_err(|e| (-32602, e))
-        }
-
         // First-class Microsoft, Google & Custom OIDC OAuth2 + Encrypted Vault
         "auth.providers.list" => {
             let list = st.oauth.load_provider_configs(&st.enclave.data_root);
@@ -514,12 +672,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                                 }
                                 Err(e) => {
                                     let _ = st.oauth.cancel_flow(&flow.flow_id);
-                                    return RpcResponse {
-                                        jsonrpc: "2.0",
-                                        id,
-                                        result: None,
-                                        error: Some(RpcError { code: -32060, message: e }),
-                                    };
+                                    return Err((-32060, e));
                                 }
                             }
                         }
@@ -598,48 +751,6 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 Err(e) => Err((-32060, e)),
             }
         }
-        "auth.oauth.start_device" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-            ) {
-                (Ok(cfg), Ok(meta)) => st
-                    .oauth
-                    .start_device_login(cfg, meta)
-                    .map(|f| json!(f))
-                    .map_err(|e| (-32061, e)),
-                (Err(e), _) | (_, Err(e)) => Err((-32061, e)),
-            }
-        }
-        "auth.oauth.poll" => {
-            let fid = params["flow_id"].as_str().unwrap_or("");
-            let remember = params["remember"].as_bool().unwrap_or(false);
-            match st.oauth.poll_flow(fid) {
-                Ok((flow_st, Some(tok))) => {
-                    if let Some(wid) = st.auth_webviews.remove(fid) {
-                        st.webview.park_or_close(&wid);
-                    }
-                    if let Ok(_sess) = st.enclave.signin(&tok.email, Some(&tok.display_name), remember) {
-                        if let Ok(new_meta) = st.enclave.active_meta_dir() {
-                            let mut v = oauth::load_vault(&new_meta);
-                            v.insert(tok.provider.clone(), tok);
-                            let _ = oauth::save_vault(&new_meta, &v);
-                        }
-                    }
-                    Ok(json!(flow_st))
-                }
-                Ok((flow_st, None)) => {
-                    if flow_st.state == "error" || flow_st.state == "expired" || flow_st.state == "cancelled" {
-                        if let Some(wid) = st.auth_webviews.remove(fid) {
-                            st.webview.close(&wid);
-                        }
-                    }
-                    Ok(json!(flow_st))
-                }
-                Err(e) => Err((-32062, e)),
-            }
-        }
         "auth.oauth.disconnect" => {
             let prov = params["provider"].as_str().unwrap_or("microsoft");
             st.enclave
@@ -650,86 +761,6 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         }
 
         // Live Cloud Connectors (Microsoft Graph & Google Workspace APIs)
-        "cloud.sync_all" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-            ) {
-                (Ok(cfg), Ok(meta)) => cloud::sync_all(&cfg, &meta, &cloud::ApiEndpoints::default())
-                    .map(|r| json!(r))
-                    .map_err(|e| (-32063, e)),
-                (Err(e), _) | (_, Err(e)) => Err((-32063, e)),
-            }
-        }
-        "cloud.drive.list" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            let folder_id = params["folder_id"].as_str();
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-            ) {
-                (Ok(cfg), Ok(meta)) => cloud::list_drive(&cfg, &meta, folder_id, &cloud::ApiEndpoints::default())
-                    .map(|items| json!(items))
-                    .map_err(|e| (-32064, e)),
-                (Err(e), _) | (_, Err(e)) => Err((-32064, e)),
-            }
-        }
-        "cloud.drive.download" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            let item_id = params["item_id"].as_str().unwrap_or("");
-            let dest_rel = params["dest_rel"].as_str().unwrap_or("downloaded.bin");
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-                st.enclave.resolve_user_path(dest_rel),
-            ) {
-                (Ok(cfg), Ok(meta), Ok(dst)) => {
-                    cloud::download_drive_file(&cfg, &meta, item_id, &dst, &cloud::ApiEndpoints::default())
-                        .map(|n| json!({"saved": dest_rel, "bytes": n}))
-                        .map_err(|e| (-32065, e))
-                }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err((-32065, e)),
-            }
-        }
-        "cloud.drive.upload" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            let rel_path = params["rel_path"].as_str().unwrap_or("");
-            let remote_name = params["remote_name"].as_str().unwrap_or(rel_path);
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-                st.enclave.resolve_user_path(rel_path),
-            ) {
-                (Ok(cfg), Ok(meta), Ok(src)) => {
-                    cloud::upload_drive_file(&cfg, &meta, &src, remote_name, &cloud::ApiEndpoints::default())
-                        .map(|rid| json!({"uploaded": true, "remote_id": rid}))
-                        .map_err(|e| (-32066, e))
-                }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err((-32066, e)),
-            }
-        }
-        "cloud.mail.send" => {
-            let prov = params["provider"].as_str().unwrap_or("microsoft");
-            let to: Vec<String> = params["to"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let subject = params["subject"].as_str().unwrap_or("(No subject)");
-            let body = params["body"].as_str().unwrap_or("");
-            let confirmed = params["confirmed"].as_bool().unwrap_or(false);
-            match (
-                st.oauth.resolve_provider(&st.enclave.data_root, prov),
-                st.enclave.active_meta_dir(),
-            ) {
-                (Ok(cfg), Ok(meta)) => {
-                    cloud::send_or_draft_cloud_mail(&cfg, &meta, &to, subject, body, confirmed, &cloud::ApiEndpoints::default())
-                        .map(|st_str| json!({"status": st_str, "provider": prov}))
-                        .map_err(|e| (-32067, e))
-                }
-                (Err(e), _) | (_, Err(e)) => Err((-32067, e)),
-            }
-        }
         "mail.list" => {
             let folder = params["folder"].as_str();
             let query = params["query"].as_str().unwrap_or("");
@@ -746,39 +777,34 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 .map(|m| json!(mail::search_messages(&m, folder, query)))
                 .map_err(map_lock_err)
         }
-        "mail.draft.create" => {
-            let to: Vec<String> = params["to"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let cc: Vec<String> = params["cc"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let subject = params["subject"].as_str().unwrap_or("(No subject)");
-            let body = params["body"].as_str().unwrap_or("");
-            let mut atts = Vec::new();
-            if let Some(arr) = params["attach_files"].as_array() {
-                for v in arr {
-                    if let Some(rel) = v.as_str() {
-                        if let Ok(abs) = st.enclave.resolve_user_path(rel) {
-                            if let Ok(raw) = std::fs::read(&abs) {
-                                let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or(rel).to_string();
-                                atts.push(mail::MailAttachment {
-                                    name,
-                                    size_bytes: raw.len() as u64,
-                                    content_type: "application/octet-stream".into(),
-                                    enclave_rel: Some(rel.to_string()),
-                                    data_b64: Some(mail::b64_encode(&raw)),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+        "mail.draft.save" => {
+            let input: mail::DraftInput = serde_json::from_value(params.clone()).unwrap_or_default();
             st.enclave
                 .active_meta_dir()
-                .and_then(|m| mail::create_draft(&m, to, cc, subject, body, atts))
+                .and_then(|m| {
+                    // Attachments the draft has already, less those the user
+                    // removed, and workspace files to add.
+                    let keep = string_list(&params["keep_attachments"]);
+                    let mut atts: Vec<_> = mail::load_messages(&m)
+                        .into_iter()
+                        .find(|x| x.id == params["attachments_from"].as_str().unwrap_or(&input.id))
+                        .map(|x| x.attachments)
+                        .unwrap_or_default();
+                    atts.retain(|a| keep.contains(&a.name));
+                    for rel in string_list(&params["attach_files"]) {
+                        let abs = st.enclave.resolve_user_path(&rel)?;
+                        let raw = std::fs::read(&abs).map_err(|e| format!("Cannot attach '{}': {}", rel, e))?;
+                        atts.push(mail::MailAttachment {
+                            name: abs.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                            size_bytes: raw.len() as u64,
+                            content_type: "application/octet-stream".into(),
+                            blob: Some(mail::store_blob(&m, &raw)?),
+                            enclave_rel: Some(rel),
+                            data_b64: None,
+                        });
+                    }
+                    mail::save_draft(&m, input, atts)
+                })
                 .map(|d| json!(d))
                 .map_err(map_lock_err)
         }
@@ -839,55 +865,10 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 Err(e) => Err((-32602, format!("Invalid account: {}", e))),
             }
         }
-        "mail.sync_imap" => {
-            let acc_id = params["account_id"].as_str().unwrap_or("");
-            let password = params["password"].as_str().unwrap_or("");
-            let limit = params["limit"].as_u64().unwrap_or(20) as usize;
-            st.enclave
-                .active_meta_dir()
-                .and_then(|m| {
-                    let accs = mail::load_accounts(&m);
-                    let acc = accs
-                        .into_iter()
-                        .find(|a| a.id == acc_id || a.email == acc_id)
-                        .ok_or_else(|| "Account not found".to_string())?;
-                    let imported = mail::sync_imap_inbox(&m, &acc, password, limit)?;
-                    Ok(json!({"imported": imported}))
-                })
-                .map_err(map_lock_err)
-        }
-        "mail.send_smtp" => {
-            let acc_id = params["account_id"].as_str().unwrap_or("");
-            let password = params["password"].as_str().unwrap_or("");
-            let msg_id = params["id"].as_str().unwrap_or("");
-            let confirmed = params["confirmed"].as_bool().unwrap_or(false);
-            if !confirmed {
-                Err((-32010, "Explicit user confirmation required to send email".into()))
-            } else {
-                st.enclave
-                    .active_meta_dir()
-                    .and_then(|m| {
-                        let accs = mail::load_accounts(&m);
-                        let acc = accs
-                            .into_iter()
-                            .find(|a| a.id == acc_id || a.email == acc_id)
-                            .ok_or_else(|| "Account not found".to_string())?;
-                        let msgs = mail::load_messages(&m);
-                        let msg = msgs
-                            .into_iter()
-                            .find(|x| x.id == msg_id)
-                            .ok_or_else(|| "Draft message not found".to_string())?;
-                        mail::send_smtp_tls(&acc, password, &msg)?;
-                        let _ = mail::move_message(&m, msg_id, "Sent");
-                        Ok(json!({"sent": true, "id": msg_id}))
-                    })
-                    .map_err(map_lock_err)
-            }
-        }
         "calendar.list" => st
             .enclave
             .active_meta_dir()
-            .map(|m| json!(protocols::load_events(&m)))
+            .map(|m| json!(calendar::load_events(&m)))
             .map_err(map_lock_err),
         "calendar.create" => {
             let title = params["title"].as_str().unwrap_or("Event");
@@ -897,42 +878,26 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             let notes = params["notes"].as_str().unwrap_or("");
             st.enclave
                 .active_meta_dir()
-                .and_then(|m| protocols::create_event(&m, title, start, end, loc, notes))
+                .and_then(|m| calendar::create_event(&m, title, start, end, loc, notes))
                 .map(|e| json!(e))
+                .map_err(map_lock_err)
+        }
+        "calendar.delete" => {
+            let eid = params["id"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| calendar::delete_event(&m, eid))
+                .map(|b| json!({"deleted": b}))
                 .map_err(map_lock_err)
         }
         "calendar.import_ics" => {
             let ics = params["ics"].as_str().unwrap_or("");
             st.enclave
                 .active_meta_dir()
-                .and_then(|m| protocols::import_ics(&m, ics))
-                .map(|n| json!({"imported": n}))
+                .and_then(|m| calendar::import_ics(&m, ics))
+                .map(|(n, repeating)| json!({"imported": n, "repeating": repeating}))
                 .map_err(map_lock_err)
         }
-        "sync.status" => st
-            .enclave
-            .active_meta_dir()
-            .map(|m| json!(protocols::load_sync_profile(&m)))
-            .map_err(map_lock_err),
-        "sync.configure" => {
-            let provider = params["provider"].as_str().unwrap_or("local").to_string();
-            let remote_path = params["remote_path"].as_str().unwrap_or("").to_string();
-            let enabled = params["enabled"].as_bool().unwrap_or(true);
-            st.enclave
-                .active_meta_dir()
-                .and_then(|m| {
-                    let mut p = protocols::load_sync_profile(&m);
-                    p.provider = provider;
-                    p.remote_path = remote_path;
-                    p.enabled = enabled;
-                    p.state = if enabled { "synced".into() } else { "idle".into() };
-                    p.last_sync_at = Some(Utc::now().to_rfc3339());
-                    protocols::save_sync_profile(&m, &p)?;
-                    Ok(json!(p))
-                })
-                .map_err(map_lock_err)
-        }
-
         // Isolated Native / Embedded WebView Host
         "webview.open" => {
             let url = params["url"].as_str().unwrap_or("");
@@ -968,31 +933,9 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         }
         "webview.clear_session" => Ok(json!({"cleared": st.webview.clear_session()})),
 
-        // Managed Interactive PTY Terminals
-        "pty.spawn" => {
-            let shell = params["shell"].as_str();
-            match st.enclave.active_files_dir().map_err(map_lock_err) {
-                Ok(cwd) => st.terminals.spawn(&cwd, shell).map(|t| json!(t)).map_err(|e| (-32041, e)),
-                Err(e) => Err(e),
-            }
-        }
-        "pty.write" => {
-            let tid = params["id"].as_str().unwrap_or("");
-            let data = params["data"].as_str().unwrap_or("");
-            st.terminals.write(tid, data).map(|n| json!({"written": n})).map_err(|e| (-32042, e))
-        }
-        "pty.read" => {
-            let tid = params["id"].as_str().unwrap_or("");
-            st.terminals.read(tid).map(|text| json!({"output": text})).map_err(|e| (-32043, e))
-        }
-        "pty.list" => Ok(json!(st.terminals.list())),
-        "pty.close" => {
-            let tid = params["id"].as_str().unwrap_or("");
-            Ok(json!({"closed": st.terminals.close(tid)}))
-        }
-
         // Sessions & Multi-user Enclave
         "session.status" => Ok(json!({
+            "has_pin": st.enclave.has_pin(),
             "active": st.enclave.active_session().ok(),
             "sessions": st.enclave.sessions.values().collect::<Vec<_>>()
         })),
@@ -1008,7 +951,16 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         "session.lock" => st.enclave.lock().map(|s| json!(s)).map_err(|e| (-32002, e)),
         "session.unlock" => {
             let account = params["account"].as_str().unwrap_or("");
-            st.enclave.unlock(account).map(|s| json!(s)).map_err(|e| (-32001, e))
+            let pin = params["pin"].as_str().unwrap_or("");
+            st.enclave.unlock(account, pin).map(|s| json!(s)).map_err(|e| (-32001, e))
+        }
+        "session.set_pin" => {
+            let current = params["current"].as_str().unwrap_or("");
+            // Without it, a caller's mistake would remove the PIN.
+            match params["new"].as_str() {
+                Some(new) => st.enclave.set_pin(current, new).map(|set| json!({"has_pin": set})).map_err(map_lock_err),
+                None => Err((-32602, "The new PIN is missing".to_string())),
+            }
         }
         "session.switch" => {
             let slot = params["slot"].as_str().unwrap_or("");
@@ -1028,7 +980,23 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         // File Explorer & Safe Operations
         "fs.list" => {
             let rel = params["rel_dir"].as_str().unwrap_or("");
-            st.enclave.list_dir(rel).map(|r| json!(r)).map_err(map_lock_err)
+            st.enclave
+                .list_dir(rel)
+                .map(|r| {
+                    let mut out = json!(r);
+                    let tagged = st.enclave.active_meta_dir().and_then(|m| {
+                        tags::TagStore::open(&m.join("tags.db"))?.all_file_tag_map()
+                    });
+                    if let (Ok(tagged), Some(entries)) = (tagged, out["entries"].as_array_mut()) {
+                        for e in entries {
+                            let of_file = e["rel_path"].as_str().and_then(|p| tagged.get(p));
+                            e["tags"] =
+                                json!(of_file.map(|l| l.iter().map(|t| t.display()).collect::<Vec<_>>()).unwrap_or_default());
+                        }
+                    }
+                    out
+                })
+                .map_err(map_lock_err)
         }
         "fs.quicklook" => {
             let rel = params["rel_path"].as_str().unwrap_or("");
@@ -1049,11 +1017,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             st.enclave
                 .move_item(src, dst)
                 .map(|r| {
-                    if let Ok(m) = st.enclave.active_meta_dir() {
-                        if let Ok(ts) = tags::TagStore::open(&m.join("tags.db")) {
-                            let _ = ts.rename_path(src, &r);
-                        }
-                    }
+                    move_tags(&st.enclave, src, &r);
                     json!({"path": r})
                 })
                 .map_err(map_lock_err)
@@ -1064,11 +1028,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             st.enclave
                 .rename_item(rel, new_name)
                 .map(|r| {
-                    if let Ok(m) = st.enclave.active_meta_dir() {
-                        if let Ok(ts) = tags::TagStore::open(&m.join("tags.db")) {
-                            let _ = ts.rename_path(rel, &r);
-                        }
-                    }
+                    move_tags(&st.enclave, rel, &r);
                     json!({"path": r})
                 })
                 .map_err(map_lock_err)
@@ -1182,7 +1142,8 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         // Picture Viewer & Editor
         "pictures.inspect" => {
             let rel = params["rel_path"].as_str().unwrap_or("");
-            let cols = params["tui_cols"].as_u64().unwrap_or(56) as u32;
+            let cells = |key: &str| params[key].as_u64().unwrap_or(0).min(1000) as u32;
+            let terminal = (cells("tui_cols"), cells("tui_rows"));
             match (
                 st.enclave.resolve_user_path(rel),
                 st.enclave.active_files_dir(),
@@ -1190,7 +1151,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             ) {
                 (Ok(abs), Ok(root), Ok(meta)) => st
                     .pictures
-                    .inspect(&abs, rel, &root, &meta.join("pic-cache"), cols)
+                    .inspect(&abs, rel, &root, &meta.join("pic-cache"), terminal)
                     .map(|r| json!(r))
                     .map_err(map_lock_err),
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(map_lock_err(e)),
@@ -1231,11 +1192,11 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             let rel = params["rel_path"].as_str().unwrap_or("");
             let page = params["page"].as_u64().unwrap_or(1) as usize;
             let dark = params["dark_paper"].as_bool().unwrap_or(false);
-            let zoom = params["zoom"].as_f64().unwrap_or(1.0);
+            let width = params["width_px"].as_u64().unwrap_or(0).min(10_000) as u32;
             match (st.enclave.resolve_user_path(rel), st.enclave.active_meta_dir()) {
                 (Ok(abs), Ok(meta)) => st
                     .pdfs
-                    .render_page(&abs, rel, page, dark, zoom, &meta.join("pdf-cache"))
+                    .render_page(&abs, rel, page, dark, width, &meta.join("pdf-cache"))
                     .map(|r| json!(r))
                     .map_err(map_lock_err),
                 (Err(e), _) | (_, Err(e)) => Err(map_lock_err(e)),
@@ -1396,7 +1357,19 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                         .collect()
                 })
                 .unwrap_or_default();
-            st.enclave.bulk_rename(&items).map(|r| json!({"renamed": r})).map_err(map_lock_err)
+            st.enclave
+                .bulk_rename(&items)
+                .map(|r| {
+                    for (old, new) in &items {
+                        let new = match old.rsplit_once('/') {
+                            Some((dir, _)) => format!("{}/{}", dir, new),
+                            None => new.clone(),
+                        };
+                        move_tags(&st.enclave, old, &new);
+                    }
+                    json!({"renamed": r})
+                })
+                .map_err(map_lock_err)
         }
         "fs.delete_to_bin" => {
             let rel = params["rel_path"].as_str().unwrap_or("");
@@ -1408,7 +1381,18 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             st.enclave.restore_from_bin(bid).map(|r| json!({"restored": r})).map_err(map_lock_err)
         }
         "fs.bin.empty" => st.enclave.empty_bin().map(|n| json!({"removed": n})).map_err(map_lock_err),
-        "fs.undo" => st.enclave.undo_last().map(|r| json!(r)).map_err(map_lock_err),
+        "fs.undo" => st
+            .enclave
+            .undo_last()
+            .map(|r| {
+                if matches!(r.kind.as_str(), "move" | "rename" | "bulk_rename") {
+                    for (old, new) in &r.pairs {
+                        move_tags(&st.enclave, new, old);
+                    }
+                }
+                json!(r)
+            })
+            .map_err(map_lock_err),
 
         // Safe ZIP Archives
         "archive.list" => {
@@ -1469,9 +1453,7 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 .and_then(|files| {
                     let db = st.enclave.active_meta_dir()?.join("search.db");
                     let idx = search::SearchIndex::open(&db)?;
-                    if !db.exists() || idx.query(q, 1)?.is_empty() {
-                        let _ = idx.rebuild(&files);
-                    }
+                    idx.refresh(&files)?;
                     idx.query(q, limit)
                 })
                 .map(|hits| json!(hits))
@@ -1510,16 +1492,6 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                 .map(|_| json!({"saved": true}))
                 .map_err(map_lock_err)
         }
-        "widgets.weather" => {
-            let lat = params["lat"].as_f64().unwrap_or(52.37);
-            let lon = params["lon"].as_f64().unwrap_or(4.90);
-            let label = params["location"].as_str().unwrap_or("Amsterdam");
-            let pol = productivity::load_policy(&st.enclave.data_root);
-            productivity::fetch_weather(lat, lon, label, &pol)
-                .map(|w| json!(w))
-                .map_err(|e| (-32010, e))
-        }
-
         // Kanban Tasks
         "tasks.list" => st
             .enclave
@@ -1550,6 +1522,31 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
                     tasks.push(card.clone());
                     productivity::save_tasks(&m, &tasks)?;
                     Ok(json!(card))
+                })
+                .map_err(map_lock_err)
+        }
+        "tasks.update" => {
+            let tid = params["id"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| {
+                    let mut tasks = productivity::load_tasks(&m);
+                    let card = tasks.iter_mut().find(|t| t.id == tid).ok_or("This task does not exist any more")?;
+                    if let Some(v) = params["title"].as_str().filter(|v| !v.trim().is_empty()) {
+                        card.title = v.trim().to_string();
+                    }
+                    if let Some(v) = params["description"].as_str() {
+                        card.description = v.to_string();
+                    }
+                    if let Some(v) = params["priority"].as_str() {
+                        card.priority = v.to_string();
+                    }
+                    if let Some(v) = params["due_date"].as_str() {
+                        card.due_date = Some(v.to_string()).filter(|v| !v.is_empty());
+                    }
+                    let updated = card.clone();
+                    productivity::save_tasks(&m, &tasks)?;
+                    Ok(json!(updated))
                 })
                 .map_err(map_lock_err)
         }
@@ -1611,7 +1608,19 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         }
 
         // Portable App Store & Added Web Apps
-        "apps.catalog" => Ok(json!(apps::AppSupervisor::default_catalog())),
+        "apps.catalog" => Ok(json!(st.apps.catalog())),
+        "apps.launch" => {
+            let app_id = params["app_id"].as_str().unwrap_or("");
+            st.apps.launch(app_id).map(|pid| json!({"pid": pid})).map_err(|e| (-32032, e))
+        }
+        "apps.webapps.remove" => {
+            let wid = params["id"].as_str().unwrap_or("");
+            st.enclave
+                .active_meta_dir()
+                .and_then(|m| apps::AppSupervisor::remove_webapp(&m, wid))
+                .map(|b| json!({"removed": b}))
+                .map_err(map_lock_err)
+        }
         "apps.webapps.list" => st
             .enclave
             .active_meta_dir()
@@ -1632,38 +1641,12 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
             }
         }
         "apps.running" => Ok(json!(st.apps.list_running())),
-        "apps.install" => {
-            let app_id = params["app_id"].as_str().unwrap_or("");
-            let url = params["url"].as_str().unwrap_or("");
-            let sha = params["sha256"].as_str().unwrap_or("");
-            let filename = params["filename"].as_str().unwrap_or("app.bin");
-            st.apps
-                .verify_and_install_file(app_id, url, sha, filename)
-                .map(|p| json!({"installed": p.to_string_lossy()}))
-                .map_err(|e| (-32031, e))
-        }
-        "apps.launch" => {
-            let app_id = params["app_id"].as_str().unwrap_or("");
-            let bin_rel = params["binary_rel"].as_str().unwrap_or("");
-            let args: Vec<String> = params["args"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            st.apps
-                .launch_installed(app_id, bin_rel, &args)
-                .map(|pid| json!({"pid": pid}))
-                .map_err(|e| (-32032, e))
-        }
         "apps.stop" => {
             let app_id = params["app_id"].as_str().unwrap_or("");
             st.apps.stop_app(app_id).map(|b| json!({"stopped": b})).map_err(|e| (-32000, e))
         }
 
         // Natural-Language Assistant (Preview-before-Write)
-        "assistant.query" => {
-            let q = params["query"].as_str().unwrap_or("");
-            Ok(json!(st.assistant.handle_query(q)))
-        }
         "assistant.confirm" => {
             let cid = params["confirm_id"].as_str().unwrap_or("");
             match st.assistant.take_confirmation(cid) {
@@ -1704,21 +1687,13 @@ fn dispatch_rpc(state: &Arc<Mutex<DaemonState>>, method: &str, params: &Value, i
         }
 
         _ => Err((-32601, format!("Method not found: {}", method))),
-    };
+    }
+}
 
-    match res {
-        Ok(val) => RpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(val),
-            error: None,
-        },
-        Err((code, message)) => RpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(RpcError { code, message }),
-        },
+/// Tags follow a file from path OLD to NEW.
+fn move_tags(enclave: &enclave::EnclaveManager, old: &str, new: &str) {
+    if let Ok(store) = enclave.active_meta_dir().and_then(|m| tags::TagStore::open(&m.join("tags.db"))) {
+        let _ = store.rename_path(old, new);
     }
 }
 
@@ -1772,5 +1747,66 @@ mod tests {
         let _ = dispatch_rpc(&st, "session.lock", &json!({}), json!(6));
         let blocked = dispatch_rpc(&st, "fs.list", &json!({"rel_dir": ""}), json!(7));
         assert_eq!(blocked.error.unwrap().code, -32002);
+        let blocked = dispatch_rpc(&st, "cloud.sync_all", &json!({}), json!(8));
+        assert_eq!(blocked.error.unwrap().code, -32002);
+    }
+
+    fn state() -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
+        let tmp = tempdir().unwrap();
+        let st = Arc::new(Mutex::new(init_state(tmp.path().to_path_buf()).unwrap()));
+        (tmp, st)
+    }
+
+    /// A mail server that never answers must not freeze the rest.
+    #[test]
+    fn test_waiting_for_a_server_does_not_block_other_requests() {
+        let (_tmp, st) = state();
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let acc = json!({"id": "a", "label": "x", "email": "a@b.c", "username": "a", "keyring_key": "",
+                         "imap_host": "127.0.0.1", "imap_port": port, "smtp_host": "", "smtp_port": 465});
+        assert!(dispatch_rpc(&st, "mail.accounts.save", &json!({"account": acc}), json!(1)).error.is_none());
+        let bg = Arc::clone(&st);
+        std::thread::spawn(move || dispatch_rpc(&bg, "mail.sync_imap", &json!({"account_id": "a"}), json!(2)));
+        let _connection = silent.accept().unwrap();
+        let t = Instant::now();
+        assert!(dispatch_rpc(&st, "tasks.list", &json!({}), json!(3)).error.is_none());
+        assert!(t.elapsed().as_secs() < 3, "blocked for {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn test_a_panic_is_answered_and_leaves_the_service_usable() {
+        let (_tmp, st) = state();
+        let bg = Arc::clone(&st);
+        let _ = std::thread::spawn(move || {
+            let _guard = bg.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(dispatch_rpc(&st, "tasks.list", &json!({}), json!(1)).error.is_none());
+    }
+
+    #[test]
+    fn test_mail_is_never_sent_without_confirmation() {
+        let (_tmp, st) = state();
+        for method in ["mail.send_smtp", "cloud.mail.send"] {
+            let r = dispatch_rpc(&st, method, &json!({"id": "x"}), json!(1));
+            assert_eq!(r.error.unwrap().code, -32010);
+        }
+    }
+
+    #[test]
+    fn test_drafts_keep_and_add_attachments() {
+        let (_tmp, st) = state();
+        let d = dispatch_rpc(&st, "mail.draft.save", &json!({"to": ["a@b.c"], "attach_files": ["Welcome.org"]}), json!(1));
+        let d = d.result.unwrap();
+        assert_eq!(d["attachments"][0]["name"], "Welcome.org");
+        let keep = json!({"id": d["id"], "keep_attachments": ["Welcome.org"]});
+        let again = dispatch_rpc(&st, "mail.draft.save", &keep, json!(2)).result.unwrap();
+        assert_eq!(again["attachments"].as_array().unwrap().len(), 1);
+        let none = dispatch_rpc(&st, "mail.draft.save", &json!({"id": d["id"]}), json!(3)).result.unwrap();
+        assert_eq!(none["attachments"].as_array().unwrap().len(), 0);
+        let missing = dispatch_rpc(&st, "mail.draft.save", &json!({"attach_files": ["nope.txt"]}), json!(4));
+        assert!(missing.error.is_some());
     }
 }

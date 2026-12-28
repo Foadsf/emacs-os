@@ -1,7 +1,11 @@
-;;; emacs-os-sidebar.el --- Adaptive Collapsible SVG Left Navigation Rail -*- lexical-binding: t; -*-
+;;; emacs-os-sidebar.el --- Navigation rail at the left edge -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; The rail names the apps, or shows only their icons in a narrow window.
+;; Terminals get it when they are wide enough.
 
 ;;; Code:
 
@@ -9,199 +13,170 @@
 (require 'emacs-os-theme)
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
+(require 'emacs-os-state)
 
-(defvar emacs-os-sidebar-visible t
-  "Non-nil when the persistent Left Navigation Rail is shown.")
+(defvar emacs-os-music-status)
 
 (defconst emacs-os-sidebar-buffer "*Emacs OS Rail*"
-  "Dedicated buffer name for the Left Navigation Rail.")
+  "Buffer of the navigation rail.")
 
 (defconst emacs-os-sidebar-sections
-  '(("WORKSPACE"
-     ("Home"       home      "*Emacs OS Home*"        emacs-os-dashboard-open)
-     ("Files"      folder    "*Emacs OS Files*"       emacs-os-files-open)
-     ("Tags"       tag       "*Emacs OS Tags*"        emacs-os-tags-open)
-     ("Mail"       mail      "*Emacs OS Mail*"        emacs-os-mail-open)
-     ("Calendar"   calendar  "*Emacs OS Calendar*"    emacs-os-calendar-open)
-     ("Tasks"      tasks     "*Emacs OS Tasks*"       emacs-os-tasks-open)
-     ("Notes"      notes     ".org"                   emacs-os-notes-new))
-    ("MEDIA & DOCS"
-     ("PDF Studio" pdf       "*Emacs OS PDF*"         emacs-os-pdf-open)
-     ("Office"     office    "*Emacs OS Office*"      emacs-os-office-open)
-     ("Pictures"   image     "*Emacs OS Pictures*"    emacs-os-pictures-open)
-     ("Music"      music     "*Emacs OS Music*"       emacs-os-music-open))
-    ("SYSTEM"
-     ("Accounts"   user      "*Emacs OS Accounts*"    emacs-os-accounts-open)
-     ("Cloud Drive" cloud    "*Emacs OS Cloud Drive*" emacs-os-cloud-drive-open)
-     ("Web"        web       "*Emacs OS Browser*"     emacs-os-browser-open)
-     ("Terminal"   terminal  "*Emacs OS Terminal*"    emacs-os-terminal-open)
-     ("Calculator" calc      "*Emacs OS Calc*"        emacs-os-calc-open)
-     ("Assistant"  assistant "*Emacs OS Assistant*"   emacs-os-assistant-open)
-     ("Settings"   settings  "*Emacs OS Settings*"    emacs-os-settings-open)))
-  "Navigation sections shown in the Left Navigation Rail.")
-
-(define-derived-mode emacs-os-sidebar-mode special-mode "Rail"
-  "Left navigation rail mode."
-  (setq truncate-lines t
-        cursor-type nil
-        mode-line-format nil
-        header-line-format nil)
-  (emacs-os-ui-setup-buffer 'bg-alt))
+  '(("Workspace"
+     ("Home"        home      "*Emacs OS Home*"        emacs-os-dashboard-open)
+     ("Files"       folder    "*Emacs OS Files*"       emacs-os-files-open)
+     ("Tags"        tag       "*Emacs OS Tags*"        emacs-os-tags-open)
+     ("Mail"        mail      "*Emacs OS Mail*"        emacs-os-mail-open)
+     ("Calendar"    calendar  "*Emacs OS Calendar*"    emacs-os-calendar-open)
+     ("Tasks"       tasks     "*Emacs OS Tasks*"       emacs-os-tasks-open)
+     ("Notes"       notes     "*Emacs OS Notes*"       emacs-os-notes-open))
+    ("Documents"
+     ("PDF"         pdf       "*Emacs OS PDF*"         emacs-os-pdf-open)
+     ("Office"      office    "*Emacs OS Office*"      emacs-os-office-open)
+     ("Pictures"    image     "*Emacs OS Pictures*"    emacs-os-pictures-open)
+     ("Music"       music     "*Emacs OS Music*"       emacs-os-music-open))
+    ("Tools"
+     ("Web"         web       "*Emacs OS Web*"         emacs-os-browser-open)
+     ("Cloud Drive" cloud     "*Emacs OS Cloud Drive*" emacs-os-cloud-drive-open)
+     ("Terminal"    terminal  "*Emacs OS Terminal*"    emacs-os-terminal-open)
+     ("Calculator"  calc      "*Emacs OS Calculator*"  emacs-os-calc-open)
+     ("Assistant"   assistant "*Emacs OS Assistant*"   emacs-os-assistant-open)
+     ("Accounts"    user      "*Emacs OS Accounts*"    emacs-os-accounts-open)
+     ("Settings"    settings  "*Emacs OS Settings*"    emacs-os-settings-open)))
+  "Sections of the rail: (LABEL ICON BUFFER COMMAND) items.")
 
 (defun emacs-os-sidebar--compact-p ()
-  "Return non-nil when the frame is narrow enough to collapse the rail to icon-only mode."
+  "Return non-nil when there is room for icons only."
   (and (display-graphic-p)
-       (< (frame-inner-width) 980)))
+       (< (/ (frame-inner-width) (emacs-os-ui-factor)) 980)))
 
-(defun emacs-os-sidebar--active-buffer-name ()
-  "Return the buffer name of the primary non-side window."
-  (let ((main (cl-find-if (lambda (w) (not (window-parameter w 'window-side)))
-                          (window-list))))
-    (if main (buffer-name (window-buffer main)) (buffer-name))))
+(defun emacs-os-sidebar--columns ()
+  "Return the width of the rail in columns."
+  (cond ((not (display-graphic-p)) 20)
+        (t (ceiling (/ (float (emacs-os-ui-px (if (emacs-os-sidebar--compact-p) 52 184)))
+                       (frame-char-width))))))
 
-(defun emacs-os-sidebar-sync-width ()
-  "Adapt sidebar window width smoothly between compact icon rail (6 cols) and full rail (23 cols)."
-  (when-let ((win (get-buffer-window emacs-os-sidebar-buffer)))
-    (let* ((compact (emacs-os-sidebar--compact-p))
-           (target (if compact 6 23))
-           (delta (- target (window-total-width win))))
-      (when (/= delta 0)
-        (let ((window-size-fixed nil)
-              (window-min-width 5))
-          (window-preserve-size win t nil)
-          (ignore-errors (window-resize win delta t))
-          (window-preserve-size win t t)))
-      (emacs-os-sidebar-refresh))))
+(defun emacs-os-sidebar--fits-p ()
+  "Return non-nil when the frame has room for the rail."
+  (or (display-graphic-p) (>= (frame-width) 100)))
+
+(defun emacs-os-sidebar--wanted-p ()
+  "Return non-nil when the user wants to see the rail."
+  (emacs-os-state-get 'rail t))
+
+(defun emacs-os-sidebar--active-buffers ()
+  "Return the names of the buffers in the windows of this frame."
+  (mapcar (lambda (w) (buffer-name (window-buffer w))) (window-list nil 'nomini)))
+
+(defun emacs-os-sidebar--insert-item (item active compact)
+  "Insert ITEM, highlighted if ACTIVE, with its label unless COMPACT."
+  (pcase-let* ((`(,label ,icon ,_ ,command) item)
+               (start (point)))
+    (insert (if (display-graphic-p)
+                (concat (propertize " " 'display `(space :width (,(emacs-os-ui-px (if compact 8 6)))))
+                        (emacs-os-svg-icon-string icon (emacs-os-color (if active 'amber 'muted)) 17)
+                        (if compact "" (propertize " " 'display `(space :width (,(emacs-os-ui-px 11))))))
+              " ")
+            (if compact "" label))
+    (make-text-button start (point)
+                      'face nil 'follow-link t 'mouse-face 'highlight 'help-echo label
+                      'action (lambda (_)
+                                (select-window (emacs-os-ui-main-window))
+                                (emacs-os-ui-run command)))
+    (insert (if (display-graphic-p) (propertize "\n" 'line-spacing (if compact 9 5)) "\n"))
+    (put-text-property start (point) 'emacs-os-item item)
+    (put-text-property start (point) 'emacs-os-id label)
+    (add-face-text-property start (point)
+                            (if active 'emacs-os-sidebar-active-face 'emacs-os-sidebar-face)
+                            t)))
+
+(defun emacs-os-sidebar--render ()
+  "Fill the rail."
+  (let* ((compact (emacs-os-sidebar--compact-p))
+         (shown (emacs-os-sidebar--active-buffers))
+         (session (emacs-os-rpc-safe "session.status"))
+         (account (alist-get 'account (alist-get 'active session)))
+         ;; Without the section titles everything fits on a small screen.
+         (titles (and (not compact)
+                      (> (/ (window-body-height (emacs-os-ui--window) t) (emacs-os-ui-factor))
+                         (if (display-graphic-p) 640 30)))))
+    (insert (if (display-graphic-p) "\n" ""))
+    (unless compact
+      (insert (if (display-graphic-p) (propertize " " 'display `(space :width (,(emacs-os-ui-px 6)))) " ")
+              (propertize "Emacs OS" 'face `(:weight semi-bold :height ,(if (display-graphic-p) 1.2 1.0)
+                                             :foreground ,(emacs-os-color 'amber)))
+              "\n\n"))
+    (dolist (section emacs-os-sidebar-sections)
+      (when titles
+        (insert (if (display-graphic-p) (propertize " " 'display `(space :width (,(emacs-os-ui-px 6)))) " ")
+                (propertize (car section)
+                            'face `(:inherit emacs-os-muted-face :height ,(if (display-graphic-p) 0.85 1.0)))
+                "\n"))
+      (dolist (item (cdr section))
+        (emacs-os-sidebar--insert-item item (member (nth 2 item) shown) compact))
+      (when (or titles compact) (insert (propertize "\n" 'face '(:height 0.5)))))
+    (unless compact
+      (when (member (alist-get 'state emacs-os-music-status) '("playing" "paused"))
+        (insert " " (emacs-os-ui-button
+                     (concat "♪ " (emacs-os-ui-truncate
+                                   (or (alist-get 'title (alist-get 'current emacs-os-music-status)) "Track")
+                                   (- (emacs-os-ui-window-width) 4)))
+                     'emacs-os-music-open 'face 'emacs-os-amber-face)
+                "\n"))
+      (when (and account (not (equal account "local@workspace")))
+        (insert " " (emacs-os-ui-button
+                     (emacs-os-ui-truncate account (- (emacs-os-ui-window-width) 2))
+                     'emacs-os-accounts-open 'face 'emacs-os-muted-face 'help-echo account)
+                "\n")))))
 
 (defun emacs-os-sidebar-refresh ()
-  "Render the adaptive Left Navigation Rail with crisp SVG icons and active highlight."
-  (when-let ((buf (get-buffer emacs-os-sidebar-buffer)))
-    (let* ((active-name (emacs-os-sidebar--active-buffer-name))
-           (compact (emacs-os-sidebar--compact-p))
-           (music (when (emacs-os-daemon-ready-p) (emacs-os-rpc-safe "music.status")))
-           (auth (when (emacs-os-daemon-ready-p) (emacs-os-rpc-safe "auth.status")))
-           (active-sess (alist-get 'active_session auth))
-           (cloud-accts (append (alist-get 'accounts auth) nil)))
-      (with-current-buffer buf
-        (unless (derived-mode-p 'emacs-os-sidebar-mode)
-          (emacs-os-sidebar-mode))
-        (when (display-graphic-p)
-          (setq-local face-remapping-alist nil)
-          (variable-pitch-mode 1)
-          (setq-local left-margin-width (if compact 0 1)
-                      right-margin-width (if compact 0 1))
-          (face-remap-add-relative 'default :background (emacs-os-color 'bg-alt)))
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (if compact
-              (insert "\n  "
-                      (emacs-os-svg-icon-string 'logo (emacs-os-color 'amber) 20 "✦")
-                      "\n\n")
-            (insert "\n  "
-                    (emacs-os-svg-icon-string 'logo (emacs-os-color 'amber) 19 "✦")
-                    "  "
-                    (propertize "Emacs OS" 'face '(:weight semi-bold :height 1.18))
-                    "\n")
-            (insert "  "
-                    (propertize (format "v%s  ·  %s"
-                                        (if (fboundp 'emacs-os-version) (emacs-os-version) "0.5.0")
-                                        (symbol-name emacs-os-current-theme))
-                                'face 'emacs-os-muted-face)
-                    "\n\n"))
-          (dolist (sec emacs-os-sidebar-sections)
-            (unless compact
-              (insert "  "
-                      (propertize (car sec) 'face '(:height 0.76 :weight semi-bold :inherit emacs-os-muted-face))
-                      "\n"))
-            (dolist (item (cdr sec))
-              (pcase-let* ((`(,label ,icon ,match-buf ,fn) item)
-                           (is-act (and active-name (string-match-p (regexp-quote match-buf) active-name)))
-                           (col (if is-act (emacs-os-color 'amber) (emacs-os-color 'muted)))
-                           (face (if is-act 'emacs-os-sidebar-active-face 'emacs-os-sidebar-face))
-                           (prefix (if is-act (propertize "▎" 'face 'emacs-os-amber-face) " "))
-                           (btn-action (lambda (_)
-                                         (emacs-os-ui-safe-invoke
-                                          (lambda ()
-                                            (emacs-os-ui-clear-workspace)
-                                            (when (fboundp fn) (call-interactively fn))
-                                            (emacs-os-sidebar-refresh))))))
-                (insert prefix " ")
-                (insert-text-button
-                 (if compact
-                     (emacs-os-svg-icon-string icon col 17 "•")
-                   (concat (emacs-os-svg-icon-string icon col 15 "•")
-                           "  "
-                           (format "%-14s" label)))
-                 'face face
-                 'follow-link t
-                 'help-echo label
-                 'action btn-action)
-                (insert "\n")))
-            (insert "\n"))
-          (unless compact
-            (when (and music (member (alist-get 'state music) '("playing" "paused")))
-              (let* ((cur (alist-get 'current music))
-                     (st (alist-get 'state music))
-                     (title (or (alist-get 'title cur) "Track")))
-                (insert "  " (propertize (format "NOW PLAYING (%s)" st) 'face '(:height 0.74 :weight semi-bold :inherit emacs-os-amber-face)) "\n")
-                (insert "  ")
-                (insert-text-button
-                 (concat (emacs-os-svg-icon-string 'music (emacs-os-color 'amber) 14 "♪")
-                         " "
-                         (truncate-string-to-width title 15 nil nil "…"))
-                 'face 'emacs-os-sidebar-active-face
-                 'follow-link t
-                 'action (lambda (_)
-                           (emacs-os-ui-safe-invoke
-                            (lambda ()
-                              (emacs-os-ui-clear-workspace)
-                              (when (fboundp 'emacs-os-music-open) (emacs-os-music-open))))))
-                (insert "\n\n")))
-            (let* ((acct-label (or (alist-get 'account active-sess) "local@workspace"))
-                   (connected (> (length cloud-accts) 0)))
-              (insert "  " (propertize (if connected "CLOUD ENCLAVE" "LOCAL ENCLAVE")
-                                       'face `(:height 0.72 :weight semi-bold :inherit ,(if connected 'emacs-os-success-face 'emacs-os-muted-face)))
-                      "\n  ")
-              (insert-text-button
-               (concat (emacs-os-svg-icon-string (if connected 'cloud 'user)
-                                                 (emacs-os-color (if connected 'success 'muted)) 13 "@")
-                       " "
-                       (truncate-string-to-width acct-label 16 nil nil "…"))
-               'face 'emacs-os-muted-face
-               'follow-link t
-               'help-echo "Manage Accounts & Sign-In"
-               'action (lambda (_)
-                         (emacs-os-ui-safe-invoke
-                          (lambda ()
-                            (emacs-os-ui-clear-workspace)
-                            (when (fboundp 'emacs-os-accounts-open) (emacs-os-accounts-open))))))
-              (insert "\n")))
-          (goto-char (point-min)))))))
+  "Update the highlighted app in the rail."
+  (when (get-buffer-window emacs-os-sidebar-buffer)
+    (emacs-os-ui-render emacs-os-sidebar-buffer)))
+
+(defun emacs-os-sidebar-sync-width ()
+  "Show, hide or resize the rail to suit the width of the frame."
+  (let ((window (get-buffer-window emacs-os-sidebar-buffer)))
+    (cond
+     ((and window (not (emacs-os-sidebar--fits-p))) (delete-window window))
+     ((and (not window) (emacs-os-sidebar--wanted-p) (emacs-os-sidebar--fits-p)
+           ;; Not over the lock screen.
+           (not (get-buffer-window "*Emacs OS Lock*")))
+      (emacs-os-sidebar-open))
+     (window
+      (let ((delta (- (emacs-os-sidebar--columns) (window-total-width window)))
+            (window-min-width 4))
+        (unless (zerop delta)
+          (window-preserve-size window t nil)
+          (ignore-errors (window-resize window delta t t))
+          (window-preserve-size window t t)))))))
 
 (defun emacs-os-sidebar-open ()
-  "Show the adaptive Left Navigation Rail side window."
+  "Show the rail, if there is room for it."
   (interactive)
-  (setq emacs-os-sidebar-visible t)
-  (let* ((buf (get-buffer-create emacs-os-sidebar-buffer))
-         (w (if (emacs-os-sidebar--compact-p) 6 23))
-         (win (display-buffer-in-side-window
-               buf `((side . left)
-                     (slot . 0)
-                     (window-width . ,w)
-                     (preserve-size . (t . nil))
-                     (window-parameters . ((no-delete-other-windows . t)))))))
-    (when (window-live-p win)
-      (set-window-dedicated-p win t))
-    (emacs-os-sidebar-refresh)))
+  (when (emacs-os-sidebar--fits-p)
+    (let* ((buf (emacs-os-ui--setup-view emacs-os-sidebar-buffer #'emacs-os-sidebar--render 'bg-alt))
+           (window-min-width 4)
+           (window (display-buffer-in-side-window
+                    buf `((side . left) (slot . 0)
+                          (window-width . ,(emacs-os-sidebar--columns))
+                          (preserve-size . (t . nil))
+                          (window-parameters . ((no-delete-other-windows . t)
+                                                (no-other-window . t)
+                                                (mode-line-format . none)))))))
+      (when window
+        (set-window-dedicated-p window t)
+        (emacs-os-ui-render buf)))))
 
 (defun emacs-os-sidebar-toggle ()
-  "Toggle visibility of the Left Navigation Rail (Ctrl+B / Cmd+B)."
+  "Show or hide the rail."
   (interactive)
-  (if-let ((win (get-buffer-window emacs-os-sidebar-buffer)))
-      (progn
-        (delete-window win)
-        (setq emacs-os-sidebar-visible nil))
-    (emacs-os-sidebar-open)))
+  (if-let* ((window (get-buffer-window emacs-os-sidebar-buffer)))
+      (progn (emacs-os-state-put 'rail nil)
+             (delete-window window))
+    (emacs-os-state-put 'rail t)
+    (if (emacs-os-sidebar--fits-p)
+        (emacs-os-sidebar-open)
+      (message "This terminal is too narrow for the rail; it needs 100 columns."))))
 
 (provide 'emacs-os-sidebar)
 ;;; emacs-os-sidebar.el ends here

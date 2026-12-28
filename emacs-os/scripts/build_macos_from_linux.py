@@ -66,7 +66,7 @@ def run(cmd: list[str], env: dict[str, str] | None = None, cwd: pathlib.Path | N
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="v0.4.1")
+    ap.add_argument("--version", default="v0.6.0")
     ap.add_argument("--out-dir", type=pathlib.Path, default=ROOT / "dist")
     ap.add_argument("--tools-dir", type=pathlib.Path, default=ROOT / "dist" / ".macos-tools")
     args = ap.parse_args()

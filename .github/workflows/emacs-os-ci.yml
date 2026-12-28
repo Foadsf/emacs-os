@@ -20,6 +20,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Repo Hygiene Gate
         run: python3 emacs-os/tests/test_repo_hygiene.py || python emacs-os/tests/test_repo_hygiene.py
+      - name: Shell and Service Agree
+        run: python3 emacs-os/tests/test_ui_contract.py || python emacs-os/tests/test_ui_contract.py
       - name: Cargo Test (Daemon + Launcher)
         run: cargo test --manifest-path emacs-os/Cargo.toml
       - name: Daemon Self-Test

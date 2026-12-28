@@ -101,7 +101,13 @@ pub struct PublicAccountSummary {
     pub expires_at_epoch: i64,
     pub has_refresh_token: bool,
     pub connected: bool,
+    /// False for an account that only has a browser session: its address is
+    /// what the user typed, and there is no token to sync anything with.
+    pub can_sync: bool,
 }
+
+/// Scope of accounts signed in on the provider's web page only.
+pub const WEB_SESSION_SCOPE: &str = "enclave.webview";
 
 impl From<&StoredToken> for PublicAccountSummary {
     fn from(t: &StoredToken) -> Self {
@@ -113,6 +119,7 @@ impl From<&StoredToken> for PublicAccountSummary {
             expires_at_epoch: t.expires_at_epoch,
             has_refresh_token: !t.refresh_token.is_empty(),
             connected: !t.access_token.is_empty(),
+            can_sync: t.scope != WEB_SESSION_SCOPE,
         }
     }
 }
@@ -140,6 +147,7 @@ struct ActiveFlow {
     completed_token: Option<StoredToken>,
 }
 
+#[derive(Clone)]
 pub struct OAuthManager {
     flows: Arc<Mutex<HashMap<String, ActiveFlow>>>,
 }
@@ -347,7 +355,7 @@ impl OAuthManager {
             pct_encode(&cfg.client_id),
             pct_encode(&cfg.scope)
         );
-        let resp = ureq::post(&cfg.device_endpoint)
+        let resp = crate::net::agent().post(&cfg.device_endpoint)
             .set("Content-Type", "application/x-www-form-urlencoded")
             .send_string(&body)
             .map_err(|e| format!("Device code request failed: {}", e))?;
@@ -427,7 +435,7 @@ impl OAuthManager {
             form.push_str(&format!("&client_secret={}", pct_encode(&cfg.client_secret)));
         }
 
-        let res = ureq::post(&cfg.token_endpoint)
+        let res = crate::net::agent().post(&cfg.token_endpoint)
             .set("Content-Type", "application/x-www-form-urlencoded")
             .send_string(&form);
 
@@ -536,6 +544,10 @@ fn run_loopback_listener(
                 let code = params.get("code").cloned().unwrap_or_default();
                 if code.is_empty() {
                     let _ = write_callback_html(&mut stream, 400, "Missing Code", "No authorization code returned.");
+                    if let Some(f) = flows.lock().unwrap().get_mut(&flow_id) {
+                        f.status.state = "error".into();
+                        f.status.message = "The provider returned no authorization code.".into();
+                    }
                     return;
                 }
 
@@ -590,7 +602,7 @@ fn exchange_auth_code(
     if !cfg.client_secret.is_empty() {
         form.push_str(&format!("&client_secret={}", pct_encode(&cfg.client_secret)));
     }
-    let resp = ureq::post(&cfg.token_endpoint)
+    let resp = crate::net::agent().post(&cfg.token_endpoint)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(&form)
         .map_err(|e| format!("Token exchange failed: {}", e))?;
@@ -603,12 +615,20 @@ pub fn refresh_token_if_needed(
     meta_dir: &Path,
     provider: &str,
 ) -> Result<StoredToken, String> {
-    let mut vault = load_vault(meta_dir);
-    let existing = vault
+    // Refresh tokens may be valid only once: one refresh at a time.
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _one = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = load_vault(meta_dir)
         .get(provider)
         .cloned()
         .ok_or_else(|| format!("Not signed in to '{}'", provider))?;
 
+    if existing.scope == WEB_SESSION_SCOPE {
+        return Err(format!(
+            "{} is signed in for web pages only. Add an OAuth client ID in Accounts to sync mail, calendar and files.",
+            existing.email
+        ));
+    }
     let now = Utc::now().timestamp();
     if existing.expires_at_epoch > now + 120 {
         return Ok(existing);
@@ -625,7 +645,7 @@ pub fn refresh_token_if_needed(
     if !cfg.client_secret.is_empty() {
         form.push_str(&format!("&client_secret={}", pct_encode(&cfg.client_secret)));
     }
-    let resp = ureq::post(&cfg.token_endpoint)
+    let resp = crate::net::agent().post(&cfg.token_endpoint)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(&form)
         .map_err(|e| format!("Token refresh failed: {}", e))?;
@@ -642,6 +662,8 @@ pub fn refresh_token_if_needed(
     let exp_in = val["expires_in"].as_i64().unwrap_or(3600);
     updated.expires_at_epoch = Utc::now().timestamp() + exp_in;
     updated.obtained_at = Utc::now().to_rfc3339();
+    let _stores = crate::net::store_guard(meta_dir)?;
+    let mut vault = load_vault(meta_dir);
     vault.insert(provider.to_string(), updated.clone());
     save_vault(meta_dir, &vault)?;
     Ok(updated)
@@ -668,7 +690,7 @@ fn finalize_token_response(
 
     // 2. Fallback to userinfo / Graph /me endpoint if email or display_name is missing.
     if (email.is_empty() || display_name.is_empty()) && !cfg.userinfo_endpoint.is_empty() {
-        if let Ok(r) = ureq::get(&cfg.userinfo_endpoint)
+        if let Ok(r) = crate::net::agent().get(&cfg.userinfo_endpoint)
             .set("Authorization", &format!("Bearer {}", access_token))
             .call()
         {
@@ -717,6 +739,7 @@ fn finalize_token_response(
         expires_at_epoch: Utc::now().timestamp() + expires_in,
         obtained_at: Utc::now().to_rfc3339(),
     };
+    let _stores = crate::net::store_guard(meta_dir)?;
     let mut vault = load_vault(meta_dir);
     vault.insert(cfg.provider.clone(), tok.clone());
     save_vault(meta_dir, &vault)?;
@@ -969,8 +992,8 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     Ok(slice)
 }
 
-/// Record an enclave WebView-authenticated account (e.g. Google Workspace/Gmail via
-/// embedded isolated WebView when no custom OAuth Client ID is configured).
+/// Record that the user signed in to PROVIDER's web pages in the isolated
+/// browser.  Nothing verifies EMAIL, and no API access comes with it.
 pub fn store_webview_account(
     meta_dir: &Path,
     provider: &str,
@@ -993,7 +1016,7 @@ pub fn store_webview_account(
         subject: format!("enclave-webview:{}", clean_email),
         access_token: "enclave-webview-session".to_string(),
         refresh_token: String::new(),
-        scope: "enclave.webview".to_string(),
+        scope: WEB_SESSION_SCOPE.to_string(),
         expires_at_epoch: Utc::now().timestamp() + 86400 * 30,
         obtained_at: Utc::now().to_rfc3339(),
     };
@@ -1004,6 +1027,8 @@ pub fn store_webview_account(
 }
 
 fn write_callback_html(stream: &mut std::net::TcpStream, status: u16, title: &str, msg: &str) -> std::io::Result<()> {
+    // MSG can repeat what came in the request.
+    let msg = msg.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let body = format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>{}</title>\
          <style>body{{background:#0b121b;color:#e6edf3;font-family:'Segoe UI',Inter,sans-serif;\
@@ -1092,7 +1117,7 @@ pub fn b64url(bytes: &[u8]) -> String {
     out
 }
 
-fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
+pub fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
     let std_b64 = input.replace('-', "+").replace('_', "/");
     crate::mail::b64_decode(&std_b64)
 }

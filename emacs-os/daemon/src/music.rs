@@ -737,7 +737,8 @@ impl AudioSink {
 }
 
 /// Helper for tests: write a valid stereo 16-bit PCM WAV file.
-pub fn write_test_wav(path: &Path, sample_rate: u32, duration_ms: u32, freq_hz: f32) -> Result<(), String> {
+#[cfg(test)]
+fn write_test_wav(path: &Path, sample_rate: u32, duration_ms: u32, freq_hz: f32) -> Result<(), String> {
     let frames = (sample_rate as u64 * duration_ms as u64 / 1000) as usize;
     let data_len = (frames * 4) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);

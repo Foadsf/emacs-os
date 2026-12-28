@@ -1,18 +1,20 @@
-;;; emacs-os-theme.el --- Flagship Night Watch & Paper Chart GUI/TUI theme engine -*- lexical-binding: t; -*-
+;;; emacs-os-theme.el --- Colors, fonts and zoom of Emacs OS -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Cohesive WCAG-AA palettes (Obsidian Night Watch, Alabaster Paper Chart,
-;; Nordic Slate, High Contrast) with proportional sans-serif UI typography
-;; in GUI mode, crisp monospace for code/terminal, Night Light shift, display
-;; scaling, smooth precision scrolling, and zero visual clutter.
+;; Four palettes, the faces that use them, Night Light, zoom, and the
+;; settings of Emacs itself that make it calm.  Works in windows and in
+;; terminals.
 
 ;;; Code:
 
+(require 'color)
 (require 'cl-lib)
 (require 'hl-line)
+(require 'icomplete)
+(require 'emacs-os-state)
 
 (defgroup emacs-os-theme nil
   "Visual appearance and theme settings for Emacs OS."
@@ -41,7 +43,7 @@
         (amber . "#e5b54f") (amber-fg . "#111824")
         (teal . "#39d0c0") (coral . "#e88388")
         (success . "#3fb950") (warning . "#e5b54f") (danger . "#f85149")
-        (selection . "#1e3552") (night-bg . "#15120e") (night-fg . "#f2e5d0")))
+        (selection . "#1e3552")))
     (alabaster
      . ((bg . "#f6f5f0") (bg-alt . "#eceae2") (surface . "#ffffff")
         (surface-hi . "#e5e9f0") (border . "#d5d1c5") (fg . "#16202c")
@@ -49,7 +51,7 @@
         (amber . "#c88317") (amber-fg . "#ffffff")
         (teal . "#0c7a6b") (coral . "#c94c52")
         (success . "#1a7f37") (warning . "#b86e18") (danger . "#cf222e")
-        (selection . "#d7e6f7") (night-bg . "#f6efe2") (night-fg . "#2d2217")))
+        (selection . "#d7e6f7")))
     (nordic
      . ((bg . "#191f2a") (bg-alt . "#202836") (surface . "#273142")
         (surface-hi . "#313d52") (border . "#39465c") (fg . "#eceff4")
@@ -57,7 +59,7 @@
         (amber . "#ebcb8b") (amber-fg . "#191f2a")
         (teal . "#8fbcbb") (coral . "#d08770")
         (success . "#a3be8c") (warning . "#ebcb8b") (danger . "#bf616a")
-        (selection . "#314157") (night-bg . "#211e18") (night-fg . "#f3e8d7")))
+        (selection . "#314157")))
     (high-contrast
      . ((bg . "#000000") (bg-alt . "#0e0e0e") (surface . "#181818")
         (surface-hi . "#262626") (border . "#ffffff") (fg . "#ffffff")
@@ -65,7 +67,7 @@
         (amber . "#ffd700") (amber-fg . "#000000")
         (teal . "#00ff99") (coral . "#ff7788")
         (success . "#00ff00") (warning . "#ffff00") (danger . "#ff5555")
-        (selection . "#2e3d70") (night-bg . "#0c0a00") (night-fg . "#fff3cc"))))
+        (selection . "#2e3d70"))))
   "Semantic color palettes for Emacs OS themes.")
 
 (defface emacs-os-title-face '((t :weight semi-bold :height 1.55))
@@ -84,6 +86,8 @@
   "Face for warm amber focus highlights." :group 'emacs-os-theme)
 (defface emacs-os-active-row-face '((t :weight semi-bold :extend t))
   "Face for Night Watch amber active selection row." :group 'emacs-os-theme)
+(defface emacs-os-current-face '((t :extend t))
+  "Face of the item that commands act on." :group 'emacs-os-theme)
 (defface emacs-os-sidebar-face '((t :extend t))
   "Face for elevated left navigation rail." :group 'emacs-os-theme)
 (defface emacs-os-sidebar-active-face '((t :weight semi-bold :extend t))
@@ -114,9 +118,21 @@
   (or (alist-get (or theme emacs-os-current-theme) emacs-os-palettes)
       (alist-get 'obsidian emacs-os-palettes)))
 
+(defun emacs-os-theme--warm (color)
+  "Return COLOR with less blue, for Night Light."
+  (pcase-let ((`(,r ,g ,b) (color-name-to-rgb color)))
+    (color-rgb-to-hex r (* g 0.91) (* b 0.72) 2)))
+
 (defun emacs-os-color (key)
-  "Lookup semantic color KEY in the active palette."
-  (alist-get key (emacs-os-palette)))
+  "Return the color of KEY in the active palette."
+  (let ((color (alist-get key (emacs-os-palette))))
+    (if (and color emacs-os-night-light-enabled)
+        (emacs-os-theme--warm color)
+      color)))
+
+(defun emacs-os-ui-font ()
+  "Return the family of the proportional interface font."
+  (or emacs-os-ui-font-family "Sans Serif"))
 
 (defun emacs-os-apply-theme (&optional theme)
   "Apply THEME (or active theme) across both GUI and TUI frames."
@@ -125,25 +141,24 @@
                                   '("obsidian" "alabaster" "nordic" "high-contrast")
                                   nil t))))
   (when theme
-    (setq emacs-os-current-theme theme))
-  (let* ((p (emacs-os-palette))
-         (bg (if emacs-os-night-light-enabled (alist-get 'night-bg p) (alist-get 'bg p)))
-         (fg (if emacs-os-night-light-enabled (alist-get 'night-fg p) (alist-get 'fg p)))
-         (bg-alt (alist-get 'bg-alt p))
-         (surface (alist-get 'surface p))
-         (surface-hi (alist-get 'surface-hi p))
-         (border (alist-get 'border p))
-         (muted (alist-get 'muted p))
-         (accent (alist-get 'accent p))
-         (accent-fg (alist-get 'accent-fg p))
-         (amber (alist-get 'amber p))
-         (amber-fg (alist-get 'amber-fg p))
-         (teal (alist-get 'teal p))
-         (success (alist-get 'success p))
-         (warning (alist-get 'warning p))
-         (danger (alist-get 'danger p))
-         (sel (alist-get 'selection p))
-         (ui-fam (or emacs-os-ui-font-family (face-attribute 'variable-pitch :family nil 'default))))
+    (setq emacs-os-current-theme theme)
+    (emacs-os-state-put 'theme theme))
+  (let* ((bg (emacs-os-color 'bg))
+         (fg (emacs-os-color 'fg))
+         (bg-alt (emacs-os-color 'bg-alt))
+         (surface (emacs-os-color 'surface))
+         (surface-hi (emacs-os-color 'surface-hi))
+         (border (emacs-os-color 'border))
+         (muted (emacs-os-color 'muted))
+         (accent (emacs-os-color 'accent))
+         (amber (emacs-os-color 'amber))
+         (amber-fg (emacs-os-color 'amber-fg))
+         (teal (emacs-os-color 'teal))
+         (success (emacs-os-color 'success))
+         (warning (emacs-os-color 'warning))
+         (danger (emacs-os-color 'danger))
+         (sel (emacs-os-color 'selection))
+         (ui-fam (emacs-os-ui-font)))
     (set-face-attribute 'default nil :background bg :foreground fg)
     (set-face-attribute 'fringe nil :background bg :foreground bg)
     (set-face-attribute 'cursor nil :background amber)
@@ -184,7 +199,11 @@
     (set-face-attribute 'emacs-os-card-border-face nil :background bg :foreground border)
     (set-face-attribute 'emacs-os-accent-face nil :foreground accent :weight 'semi-bold)
     (set-face-attribute 'emacs-os-amber-face nil :foreground amber :weight 'semi-bold)
-    (set-face-attribute 'emacs-os-active-row-face nil :background amber :foreground amber-fg :weight 'semi-bold :extend t)
+    (set-face-attribute 'emacs-os-active-row-face nil :background surface-hi :foreground amber :weight 'semi-bold :extend t)
+    ;; The entry that Enter takes, in the palette and other lists.
+    (require 'icomplete)
+    (set-face-attribute 'icomplete-selected-match nil :background surface-hi :foreground amber :weight 'semi-bold :extend t)
+    (set-face-attribute 'emacs-os-current-face nil :background surface-hi :extend t)
     (set-face-attribute 'emacs-os-sidebar-face nil :background bg-alt :foreground fg :extend t)
     (set-face-attribute 'emacs-os-sidebar-active-face nil :background surface-hi :foreground amber :weight 'semi-bold :extend t)
     (set-face-attribute 'emacs-os-muted-face nil :foreground muted)
@@ -213,44 +232,62 @@
       (set-face-attribute 'widget-single-line-field nil
                           :background surface :foreground fg
                           :box `(:line-width (6 . 4) :color ,accent))))
-  (when (fboundp 'emacs-os-ui-clear-svg-cache)
-    (emacs-os-ui-clear-svg-cache))
-  (when (fboundp 'emacs-os-sidebar-refresh)
-    (emacs-os-sidebar-refresh)))
+  (when (fboundp 'emacs-os-ui-refresh-all)
+    (emacs-os-ui-refresh-all)))
+
+(defconst emacs-os-theme-names
+  '((obsidian . "Obsidian") (alabaster . "Alabaster")
+    (nordic . "Nordic") (high-contrast . "High contrast"))
+  "What the themes are called.")
 
 (defun emacs-os-cycle-theme ()
-  "Cycle through available Emacs OS themes and redraw active views."
+  "Switch to the next theme."
   (interactive)
-  (let* ((order '(obsidian alabaster nordic high-contrast))
-         (idx (or (cl-position emacs-os-current-theme order) 0))
-         (next (nth (mod (1+ idx) (length order)) order)))
-    (emacs-os-apply-theme next)
-    (when (get-buffer "*Emacs OS Home*")
-      (when (fboundp 'emacs-os-dashboard-render)
-        (emacs-os-dashboard-render)))
-    (message "Theme: %s" next)))
+  (let ((order (mapcar #'car emacs-os-theme-names)))
+    (emacs-os-apply-theme (or (cadr (memq emacs-os-current-theme order)) (car order)))
+    (message "Theme: %s" (alist-get emacs-os-current-theme emacs-os-theme-names))))
 
 (defun emacs-os-toggle-night-light ()
-  "Toggle warm Night Light color filter."
+  "Toggle warm colors for the evening."
   (interactive)
   (setq emacs-os-night-light-enabled (not emacs-os-night-light-enabled))
+  (emacs-os-state-put 'night-light emacs-os-night-light-enabled)
   (emacs-os-apply-theme)
-  (message "Night Light: %s" (if emacs-os-night-light-enabled "ON" "OFF")))
+  (message "Night Light: %s" (if emacs-os-night-light-enabled "on" "off")))
+
+(defconst emacs-os-theme--base-height 102
+  "Height of the default face at 100% zoom, in 1/10 pt.")
+
+(defun emacs-os-zoom-percent ()
+  "Return the zoom in percent."
+  (+ 100 (* 10 emacs-os-scale-step)))
+
+(defun emacs-os-theme--apply-zoom ()
+  "Set the font sizes for the current zoom."
+  (when (display-graphic-p)
+    (let ((height (/ (* emacs-os-theme--base-height (emacs-os-zoom-percent)) 100)))
+      ;; Zooming changes the text, not the size of the window.
+      (let ((frame-inhibit-implied-resize t))
+        (set-face-attribute 'default nil :height height)
+        (set-face-attribute 'fixed-pitch nil :height 1.0)
+        (set-face-attribute 'variable-pitch nil :height 1.04)))
+    (when (fboundp 'emacs-os-ui-refresh-all)
+      (emacs-os-ui-refresh-all))))
 
 (defun emacs-os-scale-adjust (delta)
-  "Adjust global GUI text scale by DELTA steps (0 resets)."
-  (interactive "nScale delta: ")
-  (setq emacs-os-scale-step
-        (if (= delta 0) 0 (max -4 (min 8 (+ emacs-os-scale-step delta)))))
-  (when (display-graphic-p)
-    (let ((base 106))
-      (set-face-attribute 'default nil :height (+ base (* emacs-os-scale-step 12)))
-      (set-face-attribute 'variable-pitch nil :height (+ base 4 (* emacs-os-scale-step 12)))))
-  (message "Display scale: %d%%" (+ 100 (* emacs-os-scale-step 10))))
+  "Zoom in by DELTA steps of 10%; 0 goes back to 100%."
+  (interactive "nZoom steps: ")
+  (if (not (display-graphic-p))
+      (message "The terminal program sets the text size.")
+    (setq emacs-os-scale-step
+          (if (= delta 0) 0 (max -4 (min 10 (+ emacs-os-scale-step delta)))))
+    (emacs-os-state-put 'zoom emacs-os-scale-step)
+    (emacs-os-theme--apply-zoom)
+    (message "Zoom: %d%%" (emacs-os-zoom-percent))))
 
-(defun emacs-os-scale-increase () (interactive) (emacs-os-scale-adjust 1))
-(defun emacs-os-scale-decrease () (interactive) (emacs-os-scale-adjust -1))
-(defun emacs-os-scale-reset () (interactive) (emacs-os-scale-adjust 0))
+(defun emacs-os-scale-increase () "Zoom in." (interactive) (emacs-os-scale-adjust 1))
+(defun emacs-os-scale-decrease () "Zoom out." (interactive) (emacs-os-scale-adjust -1))
+(defun emacs-os-scale-reset () "Reset the zoom to 100%." (interactive) (emacs-os-scale-adjust 0))
 
 (defun emacs-os--apply-modern-typography ()
   "Select crisp proportional UI fonts and monospace code fonts in GUI frames."
@@ -261,32 +298,53 @@
                        "Cantarell" "Noto Sans" "Helvetica Neue" "DejaVu Sans")))
       (when-let ((mf (cl-find-if (lambda (f) (find-font (font-spec :name f))) mono-pref)))
         (setq emacs-os-mono-font-family mf)
-        (set-face-attribute 'default nil :family mf :height 102)
-        (set-face-attribute 'fixed-pitch nil :family mf :height 102))
+        (set-face-attribute 'default nil :family mf)
+        (set-face-attribute 'fixed-pitch nil :family mf))
       (when-let ((sf (cl-find-if (lambda (f) (find-font (font-spec :name f))) sans-pref)))
         (setq emacs-os-ui-font-family sf)
-        (set-face-attribute 'variable-pitch nil :family sf :height 106)))
+        (set-face-attribute 'variable-pitch nil :family sf)))
+    (emacs-os-theme--apply-zoom)
     (setq-default line-spacing 0.16
                   cursor-type '(bar . 2))
-    (modify-all-frames-parameters '((internal-border-width . 8)
-                                    (left-fringe . 4)
-                                    (right-fringe . 4)))
-    (when (< (frame-pixel-width) 1180)
-      (set-frame-size (selected-frame) 1260 780 t))))
+    (modify-all-frames-parameters '((internal-border-width . 0)
+                                    (left-fringe . 0)
+                                    (right-fringe . 0)))
+    (emacs-os-theme--place-frame)))
+
+(defun emacs-os-theme--place-frame ()
+  "Give the first window a comfortable size that fits its screen."
+  (let* ((factor (/ (float (aref (font-info (face-font 'default)) 2))
+                    (* 13.6 (/ (emacs-os-zoom-percent) 100.0))))
+         (area (frame-monitor-workarea))
+         (w (min (round (* 1280 factor)) (- (nth 2 area) 80)))
+         (h (min (round (* 800 factor)) (- (nth 3 area) 100))))
+    (set-frame-size nil w h t)
+    (set-frame-position nil
+                        (+ (nth 0 area) (max 0 (/ (- (nth 2 area) w) 2)))
+                        (+ (nth 1 area) (max 0 (/ (- (nth 3 area) h 40) 2))))))
+
+(defun emacs-os-theme-restore ()
+  "Take over the saved theme, Night Light and zoom."
+  (setq emacs-os-night-light-enabled (emacs-os-state-get 'night-light)
+        emacs-os-scale-step (let ((z (emacs-os-state-get 'zoom 0)))
+                              (if (integerp z) (max -4 (min 10 z)) 0)))
+  (let ((theme (emacs-os-state-get 'theme)))
+    (when (assq theme emacs-os-palettes)
+      (setq emacs-os-current-theme theme))))
 
 (defun emacs-os-configure-chrome ()
-  "Configure calm, clutter-free chrome and natural mouse/scroll UX for GUI and TUI."
+  "Set up a calm frame without bars and with natural scrolling."
+  (emacs-os-theme-restore)
   (when (fboundp 'tool-bar-mode) (tool-bar-mode -1))
   (when (fboundp 'scroll-bar-mode) (scroll-bar-mode -1))
   (when (fboundp 'menu-bar-mode) (menu-bar-mode -1))
   (when (and (display-graphic-p) (fboundp 'context-menu-mode))
     (context-menu-mode 1))
-  (when (fboundp 'fido-vertical-mode)
-    (setq icomplete-prospects-height 10)
-    (fido-vertical-mode 1))
+  (setq icomplete-prospects-height 12
+        icomplete-compute-delay 0)
+  (fido-vertical-mode 1)
   (setq inhibit-startup-screen t
         inhibit-startup-message t
-        inhibit-startup-echo-area-message (user-login-name)
         initial-scratch-message nil
         enable-recursive-minibuffers t
         ring-bell-function #'ignore
@@ -303,7 +361,8 @@
     (pixel-scroll-precision-mode 1))
   (emacs-os--apply-modern-typography)
   (unless (display-graphic-p)
-    (when (fboundp 'xterm-mouse-mode) (xterm-mouse-mode 1))
+    ;; The Windows console reports the mouse itself.
+    (unless (eq system-type 'windows-nt) (xterm-mouse-mode 1))
     (unless standard-display-table
       (setq standard-display-table (make-display-table)))
     (set-display-table-slot standard-display-table 'vertical-border (make-glyph-code ?│)))

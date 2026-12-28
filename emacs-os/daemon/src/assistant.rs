@@ -17,6 +17,9 @@ pub struct AssistantReply {
     pub reply: String,
     pub action: Option<serde_json::Value>,
     pub pending_confirmation: Option<PendingAction>,
+    /// Nothing built in understood the query.
+    #[serde(skip)]
+    pub unanswered: bool,
 }
 
 pub struct AssistantEngine {
@@ -45,11 +48,13 @@ impl AssistantEngine {
                     reply: format!("{} = {}", r.expression, r.formatted),
                     action: Some(serde_json::json!({"type": "calc_result", "result": r})),
                     pending_confirmation: None,
+                    unanswered: false,
                 },
                 Err(e) => AssistantReply {
                     reply: format!("Could not evaluate '{}': {}", expr, e),
                     action: None,
                     pending_confirmation: None,
+                    unanswered: false,
                 },
             };
         }
@@ -63,6 +68,7 @@ impl AssistantEngine {
                             reply: format!("Switching to Workspace {}.", idx),
                             action: Some(serde_json::json!({"type": "switch_workspace", "index": idx})),
                             pending_confirmation: None,
+                            unanswered: false,
                         };
                     }
                 }
@@ -76,6 +82,7 @@ impl AssistantEngine {
                 reply: format!("Opening {}.", app),
                 action: Some(serde_json::json!({"type": "open_app", "app": app})),
                 pending_confirmation: None,
+                unanswered: false,
             };
         }
 
@@ -85,6 +92,7 @@ impl AssistantEngine {
                 reply: format!("Searching workspace for '{}'.", term.trim()),
                 action: Some(serde_json::json!({"type": "search", "query": term.trim()})),
                 pending_confirmation: None,
+                unanswered: false,
             };
         }
 
@@ -94,6 +102,7 @@ impl AssistantEngine {
                 reply: "Toggling Night Light.".to_string(),
                 action: Some(serde_json::json!({"type": "toggle_night_light"})),
                 pending_confirmation: None,
+                unanswered: false,
             };
         }
         if lower.contains("dark mode") || lower.contains("light mode") || lower.contains("switch theme") {
@@ -101,6 +110,7 @@ impl AssistantEngine {
                 reply: "Cycling Emacs OS theme.".to_string(),
                 action: Some(serde_json::json!({"type": "cycle_theme"})),
                 pending_confirmation: None,
+                unanswered: false,
             };
         }
 
@@ -110,16 +120,17 @@ impl AssistantEngine {
                 let title = q[q.len() - rest.len()..].trim().to_string();
                 let confirm = self.stage_confirmation(
                     "create_task",
-                    format!("Create Kanban task in Inbox: \"{}\"", title),
+                    format!("Add the task \"{}\"", title),
                     serde_json::json!({"title": title, "bucket": "Inbox", "priority": "normal"}),
                 );
                 return AssistantReply {
                     reply: format!(
-                        "Preview: I will add task \"{}\". Confirm to proceed.",
+                        "Shall I add the task \"{}\"?",
                         confirm.payload["title"].as_str().unwrap_or("")
                     ),
                     action: None,
                     pending_confirmation: Some(confirm),
+                    unanswered: false,
                 };
             }
         }
@@ -128,16 +139,17 @@ impl AssistantEngine {
             let subject = q[q.len() - rest.len()..].trim().to_string();
             let confirm = self.stage_confirmation(
                 "draft_mail",
-                format!("Create local mail draft (never auto-sent): \"{}\"", subject),
+                format!("Write a mail about \"{}\"", subject),
                 serde_json::json!({"subject": subject}),
             );
             return AssistantReply {
                 reply: format!(
-                    "Preview: I will open a mail draft with subject \"{}\". Confirm to proceed.",
+                    "Shall I open a new mail with the subject \"{}\"?",
                     subject
                 ),
                 action: None,
                 pending_confirmation: Some(confirm),
+                unanswered: false,
             };
         }
 
@@ -147,26 +159,15 @@ impl AssistantEngine {
                 reply: format!("{} = {}", r.expression, r.formatted),
                 action: Some(serde_json::json!({"type": "calc_result", "result": r})),
                 pending_confirmation: None,
+                unanswered: false,
             };
         }
 
-        // 8. Optional user-configured local/OpenAI-compatible LLM endpoint (`EMACS_OS_LLM_URL`).
-        if let Ok(url) = std::env::var("EMACS_OS_LLM_URL") {
-            if !url.trim().is_empty() {
-                if let Ok(ans) = query_local_llm(&url, q) {
-                    return AssistantReply {
-                        reply: ans,
-                        action: None,
-                        pending_confirmation: None,
-                    };
-                }
-            }
-        }
-
         AssistantReply {
-            reply: "Offline Assistant ready. Try: 'open files', 'find <query>', 'workspace 2', 'add task <title>', 'draft mail <subject>', 'calc 12.5 A/dm2 to mA/cm2', or set EMACS_OS_LLM_URL for an external/local LLM.".to_string(),
+            reply: "I can open apps, find files, calculate and convert units, add tasks and draft mail. Try: open files, find report, add task Call Anna, 12.5 A/dm2 to mA/cm2.".to_string(),
             action: None,
             pending_confirmation: None,
+            unanswered: true,
         }
     }
 
@@ -189,6 +190,17 @@ impl AssistantEngine {
         self.pending.insert(id, action.clone());
         action
     }
+}
+
+/// Ask the language model that `EMACS_OS_LLM_URL` points to, if there is one.
+pub fn ask_model(query: &str) -> Option<AssistantReply> {
+    let url = std::env::var("EMACS_OS_LLM_URL").ok().filter(|u| !u.trim().is_empty())?;
+    Some(AssistantReply {
+        reply: query_local_llm(&url, query).unwrap_or_else(|e| format!("The language model did not answer: {}", e)),
+        action: None,
+        pending_confirmation: None,
+        unanswered: false,
+    })
 }
 
 fn query_local_llm(base_url: &str, prompt: &str) -> Result<String, String> {

@@ -22,7 +22,7 @@ GNU General Public License for more details.  */
 #include "lisp.h"
 #include "coding.h"
 
-#define EMACS_OS_VERSION_STRING "0.5.0"
+#include "emacs_os.h"
 
 DEFUN ("emacs-os-version", Femacs_os_version, Semacs_os_version, 0, 0, 0,
        doc: /* Return the Emacs OS distribution version string.  */)

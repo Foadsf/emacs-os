@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -46,12 +47,41 @@ impl SearchIndex {
         self.conn
             .execute("DELETE FROM files_fts", [])
             .map_err(|e| e.to_string())?;
+        self.refresh(files_root)
+    }
+
+    /// Bring the index up to date with the files.  Return how many were read.
+    pub fn refresh(&self, files_root: &Path) -> Result<usize, String> {
+        let mut known: HashMap<String, String> = {
+            let mut stmt = self.conn.prepare("SELECT rel_path, modified FROM files_fts").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
         let mut count = 0usize;
-        self.walk_and_index(files_root, files_root, &mut count)?;
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.walk_and_index(files_root, files_root, &mut known, &mut count)?;
+        // What is left was not found any more.
+        for rel in known.keys() {
+            self.forget(rel)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
     }
 
-    fn walk_and_index(&self, base: &Path, dir: &Path, count: &mut usize) -> Result<(), String> {
+    fn forget(&self, rel: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM files_fts WHERE rel_path = ?1", params![rel])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn walk_and_index(
+        &self,
+        base: &Path,
+        dir: &Path,
+        known: &mut HashMap<String, String>,
+        count: &mut usize,
+    ) -> Result<(), String> {
         if !dir.is_dir() {
             return Ok(());
         }
@@ -63,7 +93,7 @@ impl SearchIndex {
             }
             let path = entry.path();
             if path.is_dir() {
-                self.walk_and_index(base, &path, count)?;
+                self.walk_and_index(base, &path, known, count)?;
             } else if path.is_file() {
                 let rel = path
                     .strip_prefix(base)
@@ -75,13 +105,18 @@ impl SearchIndex {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                let body = extract_text_for_preview(&path, &ext);
                 let modified = entry
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
                     .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
                     .unwrap_or_default();
+                match known.remove(&rel) {
+                    Some(m) if m == modified => continue,
+                    Some(_) => self.forget(&rel)?,
+                    None => {}
+                }
+                let body = extract_text_for_preview(&path, &ext);
                 self.conn
                     .execute(
                         "INSERT INTO files_fts (rel_path, name, ext, body, modified) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -110,7 +145,8 @@ impl SearchIndex {
                     .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
                     .collect();
                 if !clean.is_empty() {
-                    terms.push(format!("{}*", clean));
+                    // Quoted: a hyphen is an operator otherwise.
+                    terms.push(format!("\"{}\"*", clean));
                 }
             }
         }
@@ -214,7 +250,11 @@ fn extract_ooxml_text(path: &Path) -> Result<String, String> {
         out.push_str(&strip_xml_tags(&raw));
         out.push('\n');
         if out.len() >= MAX_TEXT_INDEX_BYTES {
-            out.truncate(MAX_TEXT_INDEX_BYTES);
+            let mut end = MAX_TEXT_INDEX_BYTES;
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
             break;
         }
     }
@@ -499,6 +539,23 @@ fn glob_or_contains(pat: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_follows_changes_of_the_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("files");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "alpha twenty-one").unwrap();
+        let idx = SearchIndex::open(&tmp.path().join("search.db")).unwrap();
+        assert_eq!(idx.refresh(&root).unwrap(), 1);
+        assert_eq!(idx.refresh(&root).unwrap(), 0);
+        assert_eq!(idx.query("twenty-one", 5).unwrap().len(), 1);
+        fs::write(root.join("b.txt"), "alpha").unwrap();
+        fs::remove_file(root.join("a.txt")).unwrap();
+        assert_eq!(idx.refresh(&root).unwrap(), 1);
+        let hits = idx.query("alpha", 5).unwrap();
+        assert_eq!(hits.iter().map(|h| h.rel_path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+    }
     use tempfile::tempdir;
 
     #[test]

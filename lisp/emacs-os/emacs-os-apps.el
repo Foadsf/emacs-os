@@ -1,778 +1,838 @@
-;;; emacs-os-apps.el --- Built-in productivity & digital-life apps -*- lexical-binding: t; -*-
+;;; emacs-os-apps.el --- Tasks, notes, calculator, web and system -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Code:
 
-(require 'calendar)
+(require 'cl-lib)
 (require 'eww)
+(require 'shell)
+(require 'term)
 (require 'emacs-os-theme)
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
+(require 'emacs-os-state)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
+(require 'emacs-os-files)
+(require 'emacs-os-mail)
+(require 'emacs-os-calendar)
+(require 'emacs-os-session)
+
+(defvar emacs-os-keymap-profile)
+(defvar emacs-os-keymap-profiles)
+(declare-function emacs-os-select-keymap-profile "emacs-os-keys")
+(declare-function emacs-os-shortcuts-open "emacs-os-keys")
+(declare-function emacs-os-accounts-open "emacs-os-accounts")
+(declare-function emacs-os-sidebar-toggle "emacs-os-sidebar")
+(declare-function emacs-os-weather-set-place "emacs-os-dashboard")
+(declare-function emacs-os-version "emacs_os_core.c")
 
 ;; ---------------------------------------------------------------------------
-;; 1. Kanban Tasks Board
+;; Tasks
 ;; ---------------------------------------------------------------------------
+
+(defconst emacs-os-tasks-buckets '("Inbox" "In Progress" "Review" "Done")
+  "Columns of the board.")
+
+(defvar emacs-os-tasks-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "n" #'emacs-os-tasks-create-interactive)
+    map)
+  "Keys of the task board.")
 
 (defun emacs-os-tasks-open ()
-  "Open the interactive Kanban Tasks board."
+  "Show the task board."
   (interactive)
-  (let ((buf (get-buffer-create "*Emacs OS Tasks*")))
-    (switch-to-buffer buf)
-    (emacs-os-tasks-render)))
+  (emacs-os-ui-show "*Emacs OS Tasks*" #'emacs-os-tasks-render :keymap emacs-os-tasks-mode-map))
 
-(defun emacs-os-tasks-create-interactive ()
-  "Prompt to create a new Kanban card."
-  (interactive)
-  (let* ((title (read-string "Task title: "))
-         (bucket (completing-read "Bucket: " '("Inbox" "In Progress" "Review" "Done") nil t nil nil "Inbox"))
-         (priority (completing-read "Priority: " '("low" "normal" "high" "urgent") nil t nil nil "normal")))
-    (when (not (string-empty-p title))
-      (emacs-os-rpc "tasks.create" `((title . ,title) (bucket . ,bucket) (priority . ,priority)))
-      (emacs-os-notify "Tasks" "Card created" title 'success)
-      (emacs-os-tasks-render))))
+(defun emacs-os-tasks--priority-color (priority)
+  "Return the palette key for PRIORITY."
+  (pcase priority ("urgent" 'danger) ("high" 'warning) ("low" 'muted) (_ 'accent)))
+
+(defun emacs-os-tasks--detail (task)
+  "Return the second line about TASK."
+  (string-join
+   (delq nil (list (unless (equal (alist-get 'priority task) "normal") (capitalize (or (alist-get 'priority task) "")))
+                   (and (alist-get 'due_date task) (concat "due " (emacs-os-ui-when (alist-get 'due_date task))))
+                   (and (alist-get 'checklist task)
+                        (format "%d/%d steps" (seq-count (lambda (c) (alist-get 'done c)) (alist-get 'checklist task))
+                                (length (alist-get 'checklist task))))))
+   ", "))
+
+(defun emacs-os-tasks--card (task width)
+  "Return a button for TASK that is WIDTH units wide."
+  (let* ((title (alist-get 'title task)) (detail (emacs-os-tasks--detail task))
+         (color (emacs-os-color (emacs-os-tasks--priority-color (alist-get 'priority task))))
+         (open (lambda () (emacs-os-tasks-show (alist-get 'id task)))))
+    (if (emacs-os-svg-available-p)
+        (let ((w (floor (* width emacs-os-ui--unit))))
+          (emacs-os-ui-button
+           title open 'help-echo title 'pointer 'hand
+           'display
+           (emacs-os-ui-svg
+            w 56
+            (concat
+             (format "<rect x='0.75' y='0.75' width='%s' height='54.5' rx='8' fill='%s' stroke='%s'/><rect x='0.75' y='10' width='3' height='36' rx='1.5' fill='%s'/>"
+                     (- w 1.5) (emacs-os-color 'surface) (emacs-os-color 'border) color)
+             (emacs-os-ui--svg-text 14 (if (string-empty-p detail) 33 24)
+                                    (emacs-os-ui--fit-text title (- w 26) 12.5) 12.5 (emacs-os-color 'fg))
+             (emacs-os-ui--svg-text 14 42 (emacs-os-ui--fit-text detail (- w 26) 11) 11 (emacs-os-color 'muted))))))
+      (let ((text (emacs-os-ui-truncate title (- width 2))))
+        (concat (propertize (if (equal (alist-get 'priority task) "normal") "·" "!") 'face `(:foreground ,color))
+                " " (emacs-os-ui-button text open 'help-echo title))))))
 
 (defun emacs-os-tasks-render ()
-  "Render the Kanban board columns."
-  (when-let ((buf (get-buffer "*Emacs OS Tasks*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t)
-            (tasks (emacs-os-rpc-safe "tasks.list")))
-        (special-mode)
-        (setq-local header-line-format
-                    (propertize "  KANBAN TASKS   |   Click [+ New Task] or [Move] / [Done] / [Delete] on any card"
-                                'face 'emacs-os-bar-face))
-        (erase-buffer)
-        (insert (propertize "\n  Kanban Board\n\n  " 'face 'emacs-os-title-face))
-        (insert-text-button " + New Task " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-tasks-create-interactive)))
-        (insert "  ")
-        (insert-text-button " Refresh " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-tasks-render)))
-        (insert "\n\n")
-        (dolist (bucket '("Inbox" "In Progress" "Review" "Done"))
-          (let ((cards (cl-remove-if-not (lambda (c) (equal (alist-get 'bucket c) bucket)) tasks)))
-            (insert (propertize (format "  ▸ %s (%d)\n" bucket (length cards))
-                                'face 'emacs-os-card-header-face))
-            (if (null cards)
-                (insert (propertize "     (empty)\n" 'face 'emacs-os-muted-face))
-              (dolist (c cards)
-                (let ((cid (alist-get 'id c))
-                      (title (alist-get 'title c))
-                      (prio (alist-get 'priority c)))
-                  (insert (format "     • %-42s [%s]  " title prio))
-                  (insert-text-button "[Move]" 'face 'emacs-os-button-face
-                                      'action (lambda (_)
-                                                (let ((dst (completing-read "Move to bucket: "
-                                                                            '("Inbox" "In Progress" "Review" "Done")
-                                                                            nil t)))
-                                                  (emacs-os-rpc "tasks.move" `((id . ,cid) (bucket . ,dst)))
-                                                  (emacs-os-tasks-render))))
-                  (insert " ")
-                  (insert-text-button "[Del]" 'face 'emacs-os-danger-face
-                                      'action (lambda (_)
-                                                (when (yes-or-no-p (format "Delete '%s'? " title))
-                                                  (emacs-os-rpc "tasks.delete" `((id . ,cid)))
-                                                  (emacs-os-tasks-render))))
-                  (insert "\n"))))
-            (insert "\n")))
-        (goto-char (point-min))))))
+  "Fill the task board."
+  (let* ((tasks (emacs-os-rpc "tasks.list"))
+         (width (1- (emacs-os-ui-window-width)))
+         (columns (mapcar (lambda (bucket)
+                            (cons bucket (seq-filter (lambda (task) (equal (alist-get 'bucket task) bucket)) tasks)))
+                          emacs-os-tasks-buckets))
+         (open (seq-count (lambda (task) (not (equal (alist-get 'bucket task) "Done"))) tasks)))
+    (emacs-os-ui-insert-header 'tasks "Tasks" (format "%d open, %d done" open (- (length tasks) open)))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "New task" 'tasks #'emacs-os-tasks-create-interactive :primary t :key "n")
+     (and (alist-get "Done" columns nil nil #'equal)
+          (emacs-os-ui-pill "Clear done" nil #'emacs-os-tasks-clear-done)))
+    (insert "\n")
+    (if (< width 84)
+        (dolist (column columns)
+          (emacs-os-ui-insert-heading (car column) (number-to-string (length (cdr column))))
+          (if (cdr column)
+              (dolist (task (cdr column))
+                (insert (emacs-os-tasks--card task (min width 90)) "\n"))
+            (emacs-os-ui-insert-note "Nothing here.")))
+      (let* ((gap 2) (w (/ (- width (* 3 gap)) 4.0)) (w (if (display-graphic-p) w (floor w))))
+        (dotimes (i 4)
+          (let ((column (nth i columns)))
+            (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ w gap)))))
+            (insert (propertize (car column) 'face 'emacs-os-subtitle-face)
+                    (propertize (format "  %d" (length (cdr column))) 'face 'emacs-os-muted-face))))
+        (insert "\n")
+        (emacs-os-ui-insert-rule)
+        (dotimes (row (apply #'max 1 (mapcar (lambda (c) (length (cdr c))) columns)))
+          (dotimes (i 4)
+            (when-let* ((task (nth row (cdr (nth i columns)))))
+              (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ w gap)))))
+              (insert (emacs-os-tasks--card task w))))
+          (insert (if (display-graphic-p) (propertize "\n" 'line-spacing 6) "\n")))))))
+
+(defun emacs-os-tasks--redraw ()
+  "Fill the board again if it is visible."
+  (when (get-buffer-window "*Emacs OS Tasks*") (emacs-os-ui-render "*Emacs OS Tasks*")))
+
+(defun emacs-os-tasks-create-interactive ()
+  "Add a task."
+  (interactive)
+  (when-let* ((title (emacs-os-ui-read "New task: ")))
+    (emacs-os-rpc "tasks.create" `((title . ,title) (bucket . "Inbox") (priority . "normal")))
+    (emacs-os-tasks--redraw)
+    (message "Added %s." title)))
+
+(defun emacs-os-tasks-clear-done ()
+  "Delete the tasks that are done."
+  (interactive)
+  (let ((done (seq-filter (lambda (task) (equal (alist-get 'bucket task) "Done")) (emacs-os-rpc "tasks.list"))))
+    (when (yes-or-no-p (format "Delete %d finished tasks? " (length done)))
+      (dolist (task done) (emacs-os-rpc "tasks.delete" `((id . ,(alist-get 'id task)))))
+      (emacs-os-tasks--redraw))))
+
+(defun emacs-os-tasks-show (id)
+  "Show task ID in a drawer, where it can be changed."
+  (emacs-os-ui-drawer "*Emacs OS Task*" (lambda () (emacs-os-tasks--render-task id))))
+
+(defun emacs-os-tasks--render-task (id)
+  "Fill the drawer with task ID."
+  (let ((task (seq-find (lambda (task) (equal (alist-get 'id task) id)) (emacs-os-rpc "tasks.list"))))
+    (if (null task)
+        (emacs-os-ui-insert-empty 'tasks "This task is deleted" "" (emacs-os-ui-pill "Close" nil #'emacs-os-ui-back))
+      (cl-flet ((change (&rest fields)
+                  (emacs-os-rpc "tasks.update" (cons (cons 'id id) fields))
+                  (emacs-os-ui-render "*Emacs OS Task*")
+                  (emacs-os-tasks--redraw)))
+        (insert "\n" (propertize (alist-get 'title task) 'face '(:weight semi-bold :height 1.25)) "\n")
+        (unless (string-empty-p (or (alist-get 'description task) ""))
+          (insert "\n")
+          (emacs-os-ui-insert-prose (alist-get 'description task)))
+        (dolist (step (alist-get 'checklist task))
+          (insert (if (alist-get 'done step) "[x] " "[ ] ") (alist-get 'text step) "\n"))
+        (emacs-os-ui-insert-heading "Status")
+        (emacs-os-ui-insert-pills
+         (mapcar (lambda (bucket)
+                   (emacs-os-ui-pill bucket nil
+                                     (lambda ()
+                                       (emacs-os-rpc "tasks.move" `((id . ,id) (bucket . ,bucket)))
+                                       (emacs-os-ui-render "*Emacs OS Task*")
+                                       (emacs-os-tasks--redraw))
+                                     :primary (equal bucket (alist-get 'bucket task))))
+                 emacs-os-tasks-buckets))
+        (emacs-os-ui-insert-heading "Priority")
+        (emacs-os-ui-insert-pills
+         (mapcar (lambda (p)
+                   (emacs-os-ui-pill (capitalize p) nil (lambda () (change (cons 'priority p)))
+                                     :primary (equal p (alist-get 'priority task))))
+                 '("low" "normal" "high" "urgent")))
+        (emacs-os-ui-insert-heading "Due" (if (alist-get 'due_date task) (emacs-os-ui-when (alist-get 'due_date task) t) "no date"))
+        (insert "\n")
+        (emacs-os-ui-insert-pills
+         (emacs-os-ui-pill "Set date" 'calendar
+                           (lambda ()
+                             (let ((day (string-trim (read-string "Due (YYYY-MM-DD, empty for none): "
+                                                                  (or (alist-get 'due_date task) (format-time-string "%F"))))))
+                               (unless (or (string-empty-p day) (string-match-p "\\`[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]\\'" day))
+                                 (user-error "Write the date like 2026-12-31"))
+                               (change (cons 'due_date day)))))
+         (emacs-os-ui-pill "Edit title" nil
+                           (lambda ()
+                             (when-let* ((title (emacs-os-ui-read "Title: " (alist-get 'title task))))
+                               (change (cons 'title title)))))
+         (emacs-os-ui-pill "Edit details" 'notes
+                           (lambda () (change (cons 'description (read-string "Details: " (alist-get 'description task))))))
+         (emacs-os-ui-pill "Delete" 'trash
+                           (lambda ()
+                             (when (yes-or-no-p (format "Delete “%s”? " (alist-get 'title task)))
+                               (emacs-os-rpc "tasks.delete" `((id . ,id)))
+                               (emacs-os-ui-back)
+                               (emacs-os-tasks--redraw)))
+                           :danger t)
+         (emacs-os-ui-pill "Close" nil #'emacs-os-ui-back :key "q"))))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Notes & Crash-Safe Draft Recovery
+;; Notes
 ;; ---------------------------------------------------------------------------
 
-(defun emacs-os-notes-new (&optional title)
-  "Create a new Org note inside the user enclave."
-  (interactive "sNote title: ")
-  (let* ((clean (if (and title (not (string-empty-p title))) title (format-time-string "Note-%Y%m%d-%H%M")))
-         (slug (replace-regexp-in-string "[^A-Za-z0-9_-]+" "-" clean))
-         (rel (format "%s.org" slug)))
+(defvar emacs-os-notes-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "n" #'emacs-os-notes-new)
+    map)
+  "Keys of the list of notes.")
+
+(defun emacs-os-notes-open ()
+  "Show the notes."
+  (interactive)
+  (emacs-os-ui-show "*Emacs OS Notes*" #'emacs-os-notes--render :keymap emacs-os-notes-mode-map :max-width 130)
+  (emacs-os-ui-first-item))
+
+(defun emacs-os-notes--render ()
+  "Fill the list of notes."
+  (let ((notes (sort (mapcan (lambda (ext) (emacs-os-rpc "fs.find" `((query . ,(concat "type:file ext:" ext)) (limit . 500))))
+                             '("org" "md" "txt"))
+                     (lambda (a b) (string-greaterp (alist-get 'modified a) (alist-get 'modified b))))))
+    (emacs-os-ui-insert-header 'notes "Notes" (format (if (= (length notes) 1) "%d note" "%d notes") (length notes)))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "New note" 'notes #'emacs-os-notes-new :primary t :key "n")
+     (emacs-os-ui-pill "Search in notes" 'search #'emacs-os-search-files))
+    (insert "\n")
+    (if (null notes)
+        (emacs-os-ui-insert-empty 'notes "No notes yet" "Notes are plain text files in your workspace.")
+      (dolist (note notes)
+        (let ((rel (alist-get 'rel_path note)))
+          (emacs-os-ui-insert-row
+           `((,(file-name-sans-extension (alist-get 'name note)) :flex 3 :icon (notes amber "·"))
+             (,(let ((dir (emacs-os-files--parent rel))) (if (string-empty-p dir) "" dir))
+              :flex 2 :from 70 :face emacs-os-muted-face)
+             (,(emacs-os-ui-when (alist-get 'modified note)) :width 12 :align right :face emacs-os-muted-face))
+           :id rel :data note :action (lambda () (emacs-os-files-open-path rel))))))))
+
+(declare-function emacs-os-search-files "emacs-os-palette")
+
+(defun emacs-os-notes-new (title)
+  "Start a note called TITLE."
+  (interactive (list (read-string "Title of the note: ")))
+  (let* ((title (if (string-blank-p title) (format-time-string "Note %Y-%m-%d %H.%M") (string-trim title)))
+         (name (string-trim (replace-regexp-in-string "[^[:alnum:] ._-]+" "-" title) "[-. ]+" "[-. ]+"))
+         (rel (format "Notes/%s.org" (if (string-empty-p name) "Note" name))))
     (emacs-os-files-open-path rel)
     (when (= (buffer-size) 0)
-      (insert (format "#+TITLE: %s\n#+DATE: %s\n\n* Notes\n" clean (format-time-string "%Y-%m-%d"))))))
+      (insert "#+TITLE: " title "\n#+DATE: " (format-time-string "%Y-%m-%d") "\n\n")
+      (save-buffer))))
+
+;; ---------------------------------------------------------------------------
+;; Recovery of unsaved text
+;; ---------------------------------------------------------------------------
+
+(defvar-local emacs-os-recovery--tick nil "State of the buffer when it was last kept.")
+
+(defun emacs-os-recovery-id (file)
+  "Return the id under which unsaved text of FILE is kept."
+  (md5 (encode-coding-string file 'utf-8)))
 
 (defun emacs-os-recovery-autosave ()
-  "Seal unsaved modified text buffers into enclave recovery drafts."
+  "Keep a copy of the unsaved changes of all files."
   (when (emacs-os-daemon-ready-p)
     (dolist (b (buffer-list))
       (with-current-buffer b
-        (when (and (buffer-modified-p)
-                   (not (string-prefix-p " " (buffer-name b)))
-                   (not (string-prefix-p "*" (buffer-name b)))
+        (when (and buffer-file-name (buffer-modified-p)
+                   (not (eql emacs-os-recovery--tick (buffer-chars-modified-tick)))
                    (< (buffer-size) (* 2 1024 1024)))
-          (emacs-os-rpc-safe "recovery.save_draft"
-                             `((id . ,(md5 (buffer-name b)))
-                               (title . ,(buffer-name b))
-                               (target_rel . ,(or buffer-file-name ""))
-                               (content . ,(buffer-substring-no-properties (point-min) (point-max))))))))))
+          (add-hook 'after-save-hook #'emacs-os-recovery--forget nil t)
+          (when (emacs-os-rpc-safe "recovery.save_draft"
+                                   `((id . ,(emacs-os-recovery-id buffer-file-name))
+                                     (title . ,(file-name-nondirectory buffer-file-name))
+                                     (target_rel . ,buffer-file-name)
+                                     (content . ,(save-restriction
+                                                   (widen)
+                                                   (buffer-substring-no-properties (point-min) (point-max))))))
+            (setq emacs-os-recovery--tick (buffer-chars-modified-tick))))))))
+
+(defun emacs-os-recovery--forget ()
+  "Drop the kept copy: the file is saved."
+  (setq emacs-os-recovery--tick nil)
+  (emacs-os-rpc-safe "recovery.discard_draft" `((id . ,(emacs-os-recovery-id buffer-file-name)))))
 
 (defun emacs-os-recovery-open ()
-  "List and restore sealed crash-recovery drafts."
+  "Show the texts that were not saved when Emacs OS ended."
   (interactive)
-  (let ((drafts (emacs-os-rpc-safe "recovery.list_drafts"))
-        (buf (get-buffer-create "*Emacs OS Recovery*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Sealed Crash-Recovery Drafts\n\n" 'face 'emacs-os-title-face))
-        (if (null drafts)
-            (insert (propertize "  No pending unsaved drafts.\n" 'face 'emacs-os-muted-face))
-          (dolist (d drafts)
-            (let ((did (alist-get 'id d))
-                  (title (alist-get 'title d))
-                  (content (alist-get 'content d)))
-              (insert (format "  • %-36s (%s)  " title (alist-get 'saved_at d)))
-              (insert-text-button "[Restore]" 'face 'emacs-os-button-face
-                                  'action (lambda (_)
-                                            (let ((rb (get-buffer-create (format "*Recovered: %s*" title))))
-                                              (with-current-buffer rb
-                                                (erase-buffer)
-                                                (insert content))
-                                              (switch-to-buffer rb))))
-              (insert " ")
-              (insert-text-button "[Discard]" 'face 'emacs-os-danger-face
-                                  'action (lambda (_)
-                                            (emacs-os-rpc "recovery.discard_draft" `((id . ,did)))
-                                            (emacs-os-recovery-open)))
-              (insert "\n"))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Recovery*" #'emacs-os-recovery--render :max-width 130))
+
+(defun emacs-os-recovery--render ()
+  "Fill the list of unsaved texts."
+  (let ((drafts (emacs-os-rpc "recovery.list_drafts")))
+    (emacs-os-ui-insert-header 'history "Recovery" "Text that was not saved when Emacs OS ended")
+    (if (null drafts)
+        (emacs-os-ui-insert-empty 'check "Nothing to recover" "While you edit, unsaved changes are kept here every few seconds.")
+      (dolist (d drafts)
+        (let ((id (alist-get 'id d)) (file (alist-get 'target_rel d)) (title (alist-get 'title d)))
+          (emacs-os-ui-insert-row
+           `((,title :flex 2 :icon (file muted "·"))
+             (,(emacs-os-ui-when (alist-get 'saved_at d) t) :flex 1 :from 60 :face emacs-os-muted-face))
+           :id id :data d
+           :controls
+           (list (emacs-os-ui-link "Restore"
+                                   (lambda ()
+                                     (emacs-os-ui-visit
+                                      (if (and file (file-name-absolute-p file))
+                                          (find-file-noselect file)
+                                        (generate-new-buffer title)))
+                                     (erase-buffer)
+                                     (insert (alist-get 'content d))
+                                     (message "Restored. Save it to keep it.")))
+                 (emacs-os-ui-link "Discard"
+                                   (lambda ()
+                                     (when (yes-or-no-p (format "Discard the unsaved text of %s? " title))
+                                       (emacs-os-rpc "recovery.discard_draft" `((id . ,id)))
+                                       (emacs-os-ui-refresh)))
+                                   :danger t))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Calculator & Engineering Unit Converter
+;; Calculator
 ;; ---------------------------------------------------------------------------
+
+(defvar emacs-os-calc--history nil "Results, newest first: (EXPRESSION RESULT NOTE FAILED).")
+
+(defvar emacs-os-calc-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "n" #'emacs-os-calc-eval)
+    (dolist (key '("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "(" "-"))
+      (define-key map key #'emacs-os-calc-type))
+    map)
+  "Keys of the calculator.")
 
 (defun emacs-os-calc-open ()
-  "Open interactive scientific calculator and engineering unit converter."
+  "Show the calculator."
   (interactive)
-  (let ((buf (get-buffer-create "*Emacs OS Calc*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Scientific Calculator & Unit Converter\n" 'face 'emacs-os-title-face))
-        (insert (propertize "  Examples: '1,250 / 2', 'sqrt(144) + 2^3', '12.5 A/dm2 to mA/cm2', '0.4 um to uin', '100 C to F'\n\n  "
-                            'face 'emacs-os-muted-face))
-        (insert-text-button " Evaluate Expression " 'face 'emacs-os-button-face
-                            'action (lambda (_) (call-interactively #'emacs-os-calc-eval)))
-        (insert "\n\n")
-        (goto-char (point-max))))
-    (switch-to-buffer buf)
-    (call-interactively #'emacs-os-calc-eval)))
+  (emacs-os-ui-show "*Emacs OS Calculator*" #'emacs-os-calc--render :keymap emacs-os-calc-mode-map :max-width 100))
 
-(defun emacs-os-calc-eval (expr)
-  "Evaluate EXPR via the daemon calculator and append to `*Emacs OS Calc*'."
-  (interactive "sExpression or unit conversion: ")
-  (when (not (string-empty-p (string-trim expr)))
-    (let ((res (condition-case err
-                   (emacs-os-rpc "calc.eval" `((expression . ,expr)))
-                 (error (list (cons 'error (error-message-string err)))))))
-      (when-let ((buf (get-buffer-create "*Emacs OS Calc*")))
-        (with-current-buffer buf
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (if-let ((e (alist-get 'error res)))
-                (insert (propertize (format "  %s  =>  ERROR: %s\n" expr e) 'face 'emacs-os-danger-face))
-              (insert (propertize (format "  %s  =  " expr) 'face 'emacs-os-muted-face)
-                      (propertize (format "%s\n" (alist-get 'formatted res)) 'face 'emacs-os-success-face))
-              (when-let ((note (alist-get 'note res)))
-                (insert (propertize (format "     Note: %s\n" note) 'face 'emacs-os-warning-face))))))))))
+(defun emacs-os-calc--render ()
+  "Fill the calculator."
+  (emacs-os-ui-insert-header 'calc "Calculator" "Type a calculation, or units to convert")
+  (emacs-os-ui-insert-pills
+   (emacs-os-ui-pill "Calculate" 'calc #'emacs-os-calc-eval :primary t :key "n")
+   (and emacs-os-calc--history
+        (emacs-os-ui-pill "Clear" nil (lambda () (setq emacs-os-calc--history nil) (emacs-os-ui-refresh)))))
+  (insert "\n")
+  (if (null emacs-os-calc--history)
+      (progn
+        (emacs-os-ui-insert-heading "Examples")
+        (dolist (example '("1,250 / 2" "sqrt(144) + 2^3" "100 C to F" "12.5 A/dm2 to mA/cm2" "0.4 um to uin"))
+          (emacs-os-ui-insert-row `((,example :flex 1 :icon (calc muted "·")))
+                                  :id example :action (lambda () (emacs-os-calc-eval example)))))
+    (dolist (h emacs-os-calc--history)
+      (pcase-let ((`(,expression ,result ,note ,failed) h))
+        (emacs-os-ui-insert-row
+         `((,expression :flex 1 :face emacs-os-muted-face)
+           (,result :flex 1 :align right :face ,(if failed 'emacs-os-danger-face '(:weight semi-bold))))
+         :help "Copy the result"
+         :action (lambda ()
+                   (unless failed (kill-new result) (message "Copied %s." result))))
+        (when note (emacs-os-ui-insert-note note))))))
+
+(defun emacs-os-calc-type ()
+  "Start a calculation with the key that was typed."
+  (interactive)
+  (emacs-os-calc-eval (read-string "Calculate: " (string last-command-event))))
+
+(defun emacs-os-calc-eval (expression)
+  "Calculate EXPRESSION."
+  (interactive "sCalculate (or convert, like 100 C to F): ")
+  (unless (string-blank-p expression)
+    (push (condition-case err
+              (let ((r (emacs-os-rpc "calc.eval" `((expression . ,expression)))))
+                (list expression (alist-get 'formatted r) (alist-get 'note r) nil))
+            (emacs-os-rpc-error (list expression (emacs-os-error-text err) nil t)))
+          emacs-os-calc--history)
+    (setq emacs-os-calc--history (seq-take emacs-os-calc--history 50))
+    (if (get-buffer-window "*Emacs OS Calculator*")
+        (emacs-os-ui-render "*Emacs OS Calculator*")
+      (message "%s = %s" expression (nth 1 (car emacs-os-calc--history))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Web Browser & Added Web Apps (GUI WebKit xwidget + TUI eww)
+;; Web
 ;; ---------------------------------------------------------------------------
+
+(defun emacs-os-web--backend ()
+  "Return what shows web pages here: `xwidget', `window' or `text'."
+  (cond ((not (display-graphic-p)) 'text)
+        ((featurep 'xwidget-internal) 'xwidget)
+        ((memq system-type '(windows-nt darwin)) 'window)
+        (t 'text)))
 
 (defun emacs-os-open-url (url)
-  "Open URL inside Emacs OS using the shared isolated enclave WebView (NEVER host default browser).
-Falls back seamlessly to built-in `eww' in pure TUI / SSH mode."
-  (interactive "sURL (https://...): ")
-  (cond
-   ((and (display-graphic-p) (fboundp 'xwidget-webkit-browse-url))
-    (xwidget-webkit-browse-url url))
-   ((and (display-graphic-p) (emacs-os-daemon-ready-p))
-    (condition-case nil
-        (let* ((rect (emacs-os-ui-frame-embed-rect 1140 760))
-               (sess (emacs-os-rpc "webview.open" (append `((url . ,url)) rect))))
-          (emacs-os-notify "WebView" "Opened in isolated enclave"
-                           (format "%s (%s)" url (alist-get 'backend sess)) 'info))
-      (error (eww url))))
-   (t (eww url))))
+  "Open URL inside Emacs OS."
+  (interactive (list (read-string "Web address or search: ")))
+  (let ((url (emacs-os-web--address url)))
+    (pcase (emacs-os-web--backend)
+      ('xwidget (select-window (emacs-os-ui-main-window))
+                (xwidget-webkit-browse-url url))
+      ('window
+       (condition-case err
+           (progn (emacs-os-rpc "webview.open" (append `((url . ,url)) (emacs-os-ui-frame-embed-rect 1140 760)))
+                  (message "Opened %s." url))
+         (emacs-os-rpc-error
+          (message "%s Showing it as text." (emacs-os-error-text err))
+          (emacs-os-web--text url))))
+      (_ (emacs-os-web--text url)))))
+
+(declare-function xwidget-webkit-browse-url "xwidget")
+
+(defun emacs-os-web--address (text)
+  "Return the address for TEXT, which may be words to search for."
+  (let ((text (string-trim text)))
+    (cond ((string-empty-p text) (user-error "No address given"))
+          ((string-match-p "\\`[a-z]+://" text) text)
+          ((and (string-match-p "\\`[^ ]+\\.[a-z]\\{2,\\}\\(?:[:/].*\\)?\\'" text)) (concat "https://" text))
+          (t (concat "https://duckduckgo.com/html/?q=" (url-hexify-string text))))))
+
+(defun emacs-os-web--text (url)
+  "Show URL as text."
+  (select-window (emacs-os-ui-main-window))
+  (emacs-os-ui--close-companion (selected-window))
+  (eww url))
+
+(defvar emacs-os-web-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "/" #'emacs-os-open-url)
+    (define-key map "o" #'emacs-os-open-url)
+    map)
+  "Keys of the web view.")
 
 (defun emacs-os-browser-open ()
-  "Open the Web Browser & Added Web Apps launcher."
+  "Show the web apps and ask for an address."
   (interactive)
-  (let ((apps (emacs-os-rpc-safe "apps.webapps.list"))
-        (buf (get-buffer-create "*Emacs OS Browser*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Web Browser & Web Apps\n" 'face 'emacs-os-title-face))
-        (insert (propertize (format "  Engine: %s\n\n  "
-                                    (if (and (display-graphic-p) (fboundp 'xwidget-webkit-browse-url))
-                                        "Native WebView Xwidget (GUI)"
-                                      "Built-in EWW Rich Reader (GUI/TUI)"))
-                            'face 'emacs-os-muted-face))
-        (insert-text-button " Open URL... " 'face 'emacs-os-button-face
-                            'action (lambda (_) (call-interactively #'emacs-os-open-url)))
-        (insert "  ")
-        (insert-text-button " + Add Web App (https) " 'face 'emacs-os-button-face
-                            'action (lambda (_)
-                                      (let ((name (read-string "Web app name: "))
-                                            (url (read-string "HTTPS URL: " "https://")))
-                                        (emacs-os-rpc "apps.webapps.add" `((name . ,name) (url . ,url)))
-                                        (emacs-os-browser-open))))
-        (insert "\n\n")
-        (dolist (a apps)
-          (let ((name (alist-get 'name a))
-                (url (alist-get 'url a)))
-            (insert "  • ")
-            (insert-text-button (format "%-22s" name) 'face 'emacs-os-accent-face
-                                'action (lambda (_) (emacs-os-open-url url)))
-            (insert (propertize (format "  %s\n" url) 'face 'emacs-os-muted-face))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Web*" #'emacs-os-web--render :keymap emacs-os-web-mode-map :max-width 130))
+
+(defun emacs-os-web--render ()
+  "Fill the web view."
+  (let ((apps (emacs-os-rpc "apps.webapps.list")))
+    (emacs-os-ui-insert-header
+     'web "Web"
+     (pcase (emacs-os-web--backend)
+       ('text "Pages are shown as text here")
+       ('window "Pages open in a window of Emacs OS, apart from your normal browser")
+       (_ "Pages open inside Emacs OS")))
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Go to address or search" 'search #'emacs-os-open-url :primary t :key "/")
+     (emacs-os-ui-pill "Add web app" 'web #'emacs-os-web-add))
+    (emacs-os-ui-insert-heading "Web apps")
+    (insert "\n")
+    (if (null apps)
+        (emacs-os-ui-insert-note "None. Add the sites you use often.")
+      (dolist (app apps)
+        (let ((url (alist-get 'url app)) (id (alist-get 'id app)) (name (alist-get 'name app)))
+          (emacs-os-ui-insert-row
+           `((,name :flex 1 :icon (web accent "·"))
+             (,url :flex 2 :from 60 :face emacs-os-muted-face))
+           :id id :data app :action (lambda () (emacs-os-open-url url))
+           :controls (list (emacs-os-ui-link "Remove"
+                                             (lambda ()
+                                               (when (yes-or-no-p (format "Remove %s from the list? " name))
+                                                 (emacs-os-rpc "apps.webapps.remove" `((id . ,id)))
+                                                 (emacs-os-ui-refresh)))))))))))
+
+(defun emacs-os-web-add ()
+  "Add a site to the web apps."
+  (interactive)
+  (let* ((url (emacs-os-web--address (read-string "Address: " "https://")))
+         (host (or (url-host (url-generic-parse-url url)) url))
+         (name (or (emacs-os-ui-read "Name: " (string-remove-prefix "www." host)) host)))
+    (emacs-os-rpc "apps.webapps.add" `((name . ,name) (url . ,url)))
+    (emacs-os-ui-refresh)))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Mail, Calendar, Terminal, Clipboard, TaskMan, Store, Diagnostics, Settings
+;; Terminal
 ;; ---------------------------------------------------------------------------
 
-(defvar emacs-os-mail--folder "Inbox" "Active mailbox folder.")
-(defvar emacs-os-mail--query "" "Active mail search filter.")
-(defvar emacs-os-mail--selected-id nil "Currently viewed message ID.")
-
-(defun emacs-os-mail--render-reader (sel &optional inline-p)
-  "Render selected mail message SEL into current buffer (right split pane or inline)."
-  (let ((pad (if inline-p "  " "   ")))
-    (if (null sel)
-        (insert "\n\n" pad
-                (emacs-os-svg-icon-string 'mail (emacs-os-color 'muted) 28 "✉")
-                "\n\n" pad
-                (propertize "Select a message to read\n" 'face 'emacs-os-subtitle-face)
-                pad
-                (propertize "Messages from Microsoft 365, Google Workspace, or IMAP appear here." 'face 'emacs-os-muted-face)
-                "\n")
-      (let ((mid (alist-get 'id sel))
-            (from (alist-get 'from sel))
-            (to (string-join (append (alist-get 'to sel) nil) ", "))
-            (subj (alist-get 'subject sel))
-            (dt (or (alist-get 'received_at sel) ""))
-            (body (alist-get 'body sel))
-            (atts (alist-get 'attachments sel))
-            (starred (alist-get 'starred sel)))
-        (insert "\n" pad (propertize (or subj "(No subject)") 'face '(:weight semi-bold :height 1.32)) "\n\n")
-        (insert pad (propertize "From: " 'face 'emacs-os-muted-face) (propertize (or from "") 'face '(:weight semi-bold)) "\n")
-        (insert pad (propertize "To:   " 'face 'emacs-os-muted-face) (propertize to 'face 'default) "\n")
-        (when (not (string-empty-p dt))
-          (insert pad (propertize "Date: " 'face 'emacs-os-muted-face) (propertize dt 'face 'emacs-os-muted-face) "\n"))
-        (insert "\n" pad)
-        (emacs-os-ui-insert-pill "Reply" 'mail
-                                 (lambda () (emacs-os-mail-compose-interactive
-                                             (list from) (concat "Re: " subj)
-                                             (format "\n\n> %s" (replace-regexp-in-string "\n" "\n> " (or body "")))))
-                                 t "F4")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Forward" nil
-                                 (lambda () (emacs-os-mail-compose-interactive
-                                             nil (concat "Fwd: " subj)
-                                             (format "\n\n--- Forwarded ---\n%s" (or body ""))))
-                                 nil "F2")
-        (insert " ")
-        (emacs-os-ui-insert-pill (if starred "Unstar" "Star") 'star
-                                 (lambda () (emacs-os-rpc "mail.set_flags" `((id . ,mid) (starred . ,(if starred :false t))))
-                                   (emacs-os-mail-open)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Archive" 'archive
-                                 (lambda () (emacs-os-rpc "mail.move" `((id . ,mid) (folder . "Archive")))
-                                   (emacs-os-mail-open)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Trash" nil
-                                 (lambda () (emacs-os-rpc "mail.delete" `((id . ,mid)))
-                                   (setq emacs-os-mail--selected-id nil)
-                                   (emacs-os-mail-open)))
-        (insert "\n")
-        (when (> (length atts) 0)
-          (insert "\n" pad)
-          (dolist (att (append atts nil))
-            (let ((aname (alist-get 'name att))
-                  (asz (or (alist-get 'size_bytes att) 0)))
-              (emacs-os-ui-insert-pill
-               (format "%s (%d B)" aname asz) 'paperclip
-               (lambda ()
-                 (let ((dst (read-string "Save attachment to workspace path: " aname)))
-                   (emacs-os-rpc "mail.save_attachment" `((id . ,mid) (attachment . ,aname) (dest_rel . ,dst)))
-                   (emacs-os-notify "Mail" "Attachment saved" dst 'success))))
-              (insert " ")))
-          (insert "\n"))
-        (insert "\n" pad (propertize (make-string 60 ?─) 'face 'emacs-os-card-border-face) "\n\n")
-        (insert pad (replace-regexp-in-string "\n" (concat "\n" pad) (or body "")) "\n\n")))))
-
-(defun emacs-os-mail-open (&optional folder-or-subject)
-  "Open the responsive 2-Pane Master-Detail Email Client (IMAP/SMTP, Microsoft Graph, Gmail)."
-  (interactive)
-  (when (member folder-or-subject '("Inbox" "Starred" "Drafts" "Sent" "Archive" "Trash" "All"))
-    (setq emacs-os-mail--folder folder-or-subject))
-  (let* ((msgs (emacs-os-rpc-safe "mail.list"
-                                  `((folder . ,emacs-os-mail--folder)
-                                    (query . ,emacs-os-mail--query))))
-         (sel (or (cl-find-if (lambda (m) (equal (alist-get 'id m) emacs-os-mail--selected-id)) msgs)
-                  (car msgs)))
-         (split-p (>= (emacs-os-ui-workspace-px) 1020))
-         (list-buf (get-buffer-create "*Emacs OS Mail*"))
-         (read-buf (get-buffer-create "*Emacs OS Mail Reader*")))
-    (setq emacs-os-mail--selected-id (and sel (alist-get 'id sel)))
-    (if split-p
-        (emacs-os-ui-split-master-detail list-buf read-buf 0.43)
-      (emacs-os-ui-clear-workspace)
-      (switch-to-buffer list-buf))
-
-    (with-current-buffer list-buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (setq-local cursor-type nil)
-        (emacs-os-ui-setup-buffer)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert "\n  "
-                (emacs-os-svg-icon-string 'mail (emacs-os-color 'amber) 20 "✉")
-                "  "
-                (propertize "Mail" 'face 'emacs-os-title-face)
-                "   "
-                (propertize (format "%s  ·  %d" emacs-os-mail--folder (length msgs))
-                            'face 'emacs-os-muted-face)
-                "\n\n  ")
-        (dolist (fld '("Inbox" "Starred" "Drafts" "Sent" "Archive" "Trash"))
-          (let ((f fld))
-            (emacs-os-ui-insert-pill f nil (lambda () (setq emacs-os-mail--folder f) (emacs-os-mail-open))
-                                     (equal f emacs-os-mail--folder))
-            (insert " ")))
-        (insert "\n\n  ")
-        (emacs-os-ui-insert-pill "Compose" 'mail #'emacs-os-mail-compose-interactive t "n")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Search" 'search #'emacs-os-mail-search-interactive nil "/")
-        (insert " ")
-        (emacs-os-ui-insert-pill "Sync Cloud" 'cloud (lambda () (call-interactively #'emacs-os-cloud-sync-all)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "IMAP" 'settings #'emacs-os-mail-account-setup)
-        (insert "\n\n")
-
-        (if (null msgs)
-            (insert "  " (propertize "(No messages in this folder)\n" 'face 'emacs-os-muted-face))
-          (dolist (m msgs)
-            (let* ((mid (alist-get 'id m))
-                   (is-sel (equal mid emacs-os-mail--selected-id))
-                   (unread (alist-get 'unread m))
-                   (starred (alist-get 'starred m))
-                   (atts (alist-get 'attachments m))
-                   (from (truncate-string-to-width (or (alist-get 'from m) "") 24 nil nil "…"))
-                   (subj (truncate-string-to-width (or (alist-get 'subject m) "(No subject)") (if split-p 32 46) nil nil "…"))
-                   (dt (truncate-string-to-width (or (alist-get 'received_at m) "") 10)))
-              (insert "  ")
-              (insert-text-button
-               (concat (if unread (propertize "● " 'face 'emacs-os-accent-face) "  ")
-                       (if starred (propertize "★ " 'face 'emacs-os-amber-face) " ")
-                       (propertize from 'face (if is-sel 'emacs-os-active-row-face '(:weight semi-bold)))
-                       "  "
-                       (propertize dt 'face 'emacs-os-muted-face)
-                       (if (> (length atts) 0) " 📎" "")
-                       "\n      "
-                       subj
-                       "\n")
-               'face (cond (is-sel 'emacs-os-active-row-face)
-                           (unread 'default)
-                           (t 'emacs-os-muted-face))
-               'follow-link t
-               'action (lambda (_)
-                         (setq emacs-os-mail--selected-id mid)
-                         (emacs-os-rpc-safe "mail.set_flags" `((id . ,mid) (unread . :false)))
-                         (emacs-os-mail-open)))
-              (insert "\n"))))
-        (unless split-p
-          (insert "  " (propertize (make-string 64 ?─) 'face 'emacs-os-card-border-face) "\n")
-          (emacs-os-mail--render-reader sel t))
-        (goto-char (point-min))))
-
-    (when split-p
-      (with-current-buffer read-buf
-        (let ((inhibit-read-only t))
-          (special-mode)
-          (setq-local cursor-type nil)
-          (emacs-os-ui-setup-buffer 'bg-alt)
-          (setq-local truncate-lines nil word-wrap t wrap-prefix "   " header-line-format nil)
-          (erase-buffer)
-          (emacs-os-mail--render-reader sel nil)
-          (goto-char (point-min)))))
-
-    (emacs-os-ui-register-responsive "*Emacs OS Mail*" #'emacs-os-mail-open)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
-
-(defun emacs-os-mail-compose-interactive (&optional init-to init-subj init-body)
-  "Stage a new mail draft (with optional attachments; never auto-sent)."
-  (interactive)
-  (let* ((to-raw (read-string "To (comma-separated): " (if init-to (string-join init-to ", ") "")))
-         (subj (read-string "Subject: " (or init-subj "")))
-         (body (read-string "Body: " (or init-body "")))
-         (att-raw (read-string "Attach workspace file(s) (comma-separated, optional): "))
-         (to-vec (vconcat (mapcar #'string-trim (split-string to-raw "," t))))
-         (att-vec (vconcat (mapcar #'string-trim (split-string att-raw "," t)))))
-    (emacs-os-rpc "mail.draft.create"
-                  `((to . ,to-vec) (subject . ,subj) (body . ,body) (attach_files . ,att-vec)))
-    (emacs-os-notify "Mail" "Draft saved" subj 'success)
-    (setq emacs-os-mail--folder "Drafts")
-    (emacs-os-mail-open)))
-
-(defun emacs-os-mail-search-interactive ()
-  "Search messages using DNR/IMAP grammar (`from:`, `subject:`, `is:unread`, `is:starred`, `has:attachment`, `date:7d`)."
-  (interactive)
-  (setq emacs-os-mail--query (read-string "Mail search (empty clears): " emacs-os-mail--query))
-  (setq emacs-os-mail--folder "All")
-  (emacs-os-mail-open))
-
-(defun emacs-os-mail-account-setup ()
-  "Configure a real TLS IMAP/SMTP account (passwords are never saved in plaintext)."
-  (interactive)
-  (let* ((email (read-string "Email address: "))
-         (imap (read-string "IMAP host (TLS 993): " "imap.example.org"))
-         (smtp (read-string "SMTP host (TLS 465): " "smtp.example.org"))
-         (user (read-string "Username: " email)))
-    (emacs-os-rpc "mail.accounts.save"
-                  `((account . ((id . ,email) (label . ,email) (email . ,email)
-                                (imap_host . ,imap) (imap_port . 993)
-                                (smtp_host . ,smtp) (smtp_port . 465)
-                                (username . ,user) (keyring_key . ,(concat "emacs-os:" email))))))
-    (emacs-os-notify "Mail" "Account configured" email 'success)))
-
-(defun emacs-os-mail-sync-interactive ()
-  "Sync configured IMAP account over TLS (prompts securely for password)."
-  (interactive)
-  (let ((accs (emacs-os-rpc-safe "mail.accounts.list")))
-    (if (null accs)
-        (progn (message "No IMAP account configured yet.") (emacs-os-mail-account-setup))
-      (let* ((email (completing-read "Sync account: " (mapcar (lambda (a) (alist-get 'email a)) accs) nil t))
-             (pw (read-passwd (format "IMAP password for %s: " email)))
-             (res (emacs-os-rpc "mail.sync_imap" `((account_id . ,email) (password . ,pw) (limit . 25)))))
-        (emacs-os-notify "Mail" "IMAP Synced" (format "Imported %s message(s)." (alist-get 'imported res)) 'success)
-        (emacs-os-mail-open "Inbox")))))
-
-(defvar emacs-os-cal--month-offset 0 "Month offset from current month in Emacs OS Calendar.")
-
-(defun emacs-os-calendar--month-grid (month year today-d today-m today-y)
-  "Render a crisp, modern ISO-week month grid string for MONTH/YEAR."
-  (let* ((first-abs (calendar-absolute-from-gregorian (list month 1 year)))
-         (days-in-m (calendar-last-day-of-month month year))
-         (start-dow (mod (+ (calendar-day-of-week (list month 1 year)) 6) 7))
-         (mname (calendar-month-name month))
-         (out (list (concat "   " (propertize "──────────────────────────────────" 'face '(fixed-pitch emacs-os-card-border-face)) "\n")
-                    (concat "   " (propertize "Wk   Mo  Tu  We  Th  Fr  Sa  Su" 'face '(fixed-pitch emacs-os-muted-face)) "\n")
-                    (concat "   " (propertize (format "%s %d" mname year) 'face '(:weight semi-bold :height 1.15)) "\n")))
-         (day 1)
-         (dow 0))
-    (while (<= day days-in-m)
-      (let* ((cur-abs (calendar-absolute-from-gregorian (list month day year)))
-             (iso-wk (car (calendar-iso-from-absolute cur-abs)))
-             (row (concat "   " (propertize (format "W%02d  " iso-wk) 'face '(fixed-pitch emacs-os-accent-face)))))
-        (setq dow 0)
-        (while (< dow 7)
-          (if (or (and (= day 1) (< dow start-dow)) (> day days-in-m))
-              (setq row (concat row (propertize "    " 'face 'fixed-pitch)))
-            (let ((is-today (and (= day today-d) (= month today-m) (= year today-y))))
-              (setq row (concat row
-                                (propertize (format "%2d  " day)
-                                            'face (if is-today
-                                                      '(fixed-pitch emacs-os-active-row-face)
-                                                    (if (>= dow 5)
-                                                        '(fixed-pitch emacs-os-muted-face)
-                                                      'fixed-pitch)))))
-              (setq day (1+ day))))
-          (setq dow (1+ dow)))
-        (push (concat row "\n") out)))
-    (apply #'concat (nreverse out))))
-
-(defun emacs-os-calendar-open ()
-  "Open the sleek responsive 2-Pane Emacs OS Calendar & Cloud Agenda (zero stuck splits)."
-  (interactive)
-  (let* ((now (calendar-current-date))
-         (tm (nth 0 now)) (td (nth 1 now)) (ty (nth 2 now))
-         (total-m (+ (* ty 12) (1- tm) emacs-os-cal--month-offset))
-         (m1 (1+ (mod total-m 12)))
-         (y1 (/ total-m 12))
-         (m2 (if (= m1 12) 1 (1+ m1)))
-         (y2 (if (= m1 12) (1+ y1) y1))
-         (events (append (emacs-os-rpc-safe "calendar.list") nil))
-         (split-p (>= (emacs-os-ui-workspace-px) 980))
-         (cal-buf (get-buffer-create "*Emacs OS Calendar*"))
-         (ag-buf (get-buffer-create "*Emacs OS Calendar Agenda*")))
-    (if split-p
-        (emacs-os-ui-split-master-detail cal-buf ag-buf 0.46)
-      (emacs-os-ui-clear-workspace)
-      (switch-to-buffer cal-buf))
-
-    (with-current-buffer cal-buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (setq-local cursor-type nil header-line-format nil)
-        (emacs-os-ui-setup-buffer)
-        (erase-buffer)
-        (insert "\n   "
-                (emacs-os-svg-icon-string 'calendar (emacs-os-color 'amber) 20 "C")
-                "  "
-                (propertize "Calendar" 'face 'emacs-os-title-face)
-                "   "
-                (propertize (format-time-string "Today: %a %d %b %Y (W%V)") 'face 'emacs-os-muted-face)
-                "\n\n   ")
-        (emacs-os-ui-insert-pill "◀ Prev" nil (lambda () (setq emacs-os-cal--month-offset (1- emacs-os-cal--month-offset)) (emacs-os-calendar-open)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Today" nil (lambda () (setq emacs-os-cal--month-offset 0) (emacs-os-calendar-open)) t)
-        (insert " ")
-        (emacs-os-ui-insert-pill "Next ▶" nil (lambda () (setq emacs-os-cal--month-offset (1+ emacs-os-cal--month-offset)) (emacs-os-calendar-open)))
-        (insert " ")
-        (emacs-os-ui-insert-pill "Sync Cloud" 'cloud (lambda () (call-interactively #'emacs-os-cloud-sync-all) (emacs-os-calendar-open)))
-        (insert "\n\n")
-        (insert (emacs-os-calendar--month-grid m1 y1 td tm ty))
-        (insert "\n")
-        (insert (emacs-os-calendar--month-grid m2 y2 td tm ty))
-        (unless split-p
-          (insert "\n   " (propertize "Upcoming Agenda\n\n" 'face 'emacs-os-subtitle-face))
-          (if (null events)
-              (insert "   " (propertize "No events yet. Sync Microsoft/Google Calendar or import an .ics file.\n" 'face 'emacs-os-muted-face))
-            (dolist (ev (seq-take events 12))
-              (insert "   • " (propertize (or (alist-get 'summary ev) "Event") 'face '(:weight semi-bold))
-                      "  " (propertize (or (alist-get 'start ev) "") 'face 'emacs-os-muted-face) "\n"))))
-        (goto-char (point-min))))
-
-    (when split-p
-      (with-current-buffer ag-buf
-        (let ((inhibit-read-only t))
-          (special-mode)
-          (setq-local cursor-type nil header-line-format nil truncate-lines nil word-wrap t)
-          (emacs-os-ui-setup-buffer 'bg-alt)
-          (erase-buffer)
-          (insert "\n   " (propertize "Agenda & Cloud Events" 'face 'emacs-os-subtitle-face)
-                  "   " (propertize (format "(%d event%s)" (length events) (if (= (length events) 1) "" "s"))
-                                    'face 'emacs-os-muted-face)
-                  "\n\n")
-          (if (null events)
-              (insert "   " (propertize "No calendar events synced yet.\n\n   Connect Microsoft 365 or Google Calendar in Accounts to sync your live schedule here.\n\n   "
-                                        'face 'emacs-os-muted-face))
-            (dolist (ev (seq-take events 25))
-              (insert "   " (emacs-os-svg-icon-string 'calendar (emacs-os-color 'accent) 14 "•") "  "
-                      (propertize (or (alist-get 'summary ev) "(Untitled event)") 'face '(:weight semi-bold)) "\n"
-                      "      " (propertize (format "%s%s"
-                                                   (or (alist-get 'start ev) "")
-                                                   (if-let ((loc (alist-get 'location ev)))
-                                                       (if (not (string-empty-p loc)) (format "  ·  %s" loc) "")
-                                                     ""))
-                                           'face 'emacs-os-muted-face)
-                      "\n\n")))
-          (insert "   ")
-          (emacs-os-ui-insert-pill "Open Accounts" 'user #'emacs-os-accounts-open)
-          (insert "\n")
-          (goto-char (point-min)))))
-
-    (emacs-os-ui-register-responsive "*Emacs OS Calendar*" #'emacs-os-calendar-open)
-    (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))))
+(defvar explicit-pwsh.exe-args)
+(defvar comint-process-echoes)
+(defvar explicit-powershell.exe-args)
 
 (defun emacs-os-terminal-open ()
-  "Open an interactive terminal shell inside Emacs OS."
+  "Open a terminal in the workspace."
   (interactive)
-  (if (eq system-type 'windows-nt)
-      (let ((explicit-shell-file-name
-             (or (executable-find "pwsh")
-                 (executable-find "powershell")
-                 (executable-find "cmd"))))
-        (shell "*Emacs OS Terminal*"))
-    (let ((sh (or (getenv "SHELL") (executable-find "zsh") (executable-find "bash") "/bin/sh")))
-      (ansi-term sh "Emacs OS Terminal"))))
+  (let ((default-directory (emacs-os-workspace-root))
+        (name "*Emacs OS Terminal*"))
+    (if (process-live-p (get-buffer-process name))
+        (emacs-os-ui-visit (get-buffer name))
+      (select-window (emacs-os-ui-main-window))
+      (emacs-os-ui--close-companion (selected-window))
+      (if (eq system-type 'windows-nt)
+          (let* ((shell (or (executable-find "pwsh") (executable-find "powershell") (executable-find "cmd")))
+                 (explicit-shell-file-name shell)
+                 (coding-system-for-read 'utf-8)
+                 (coding-system-for-write 'utf-8-unix)
+                 (display-buffer-overriding-action '(display-buffer-same-window))
+                 ;; Without a console the shell has to be told to use UTF-8.
+                 ;; Profiles are written for a console; many end the shell
+                 ;; or fail when it reads from a pipe.
+                 (args '("-NoLogo" "-NoProfile" "-NoExit" "-Command"
+                         "[Console]::OutputEncoding=[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)"))
+                 (explicit-pwsh.exe-args args)
+                 (explicit-powershell.exe-args args))
+            (ignore explicit-pwsh.exe-args explicit-powershell.exe-args)
+            (shell name)
+            ;; PowerShell repeats what it reads.
+            (setq-local comint-process-echoes (and (string-match-p "p\\(wsh\\|owershell\\)" shell) t)))
+        (let ((shell (or (getenv "SHELL") (executable-find "bash") "/bin/sh")))
+          (set-buffer (make-term "Emacs OS Terminal" shell))
+          (term-mode)
+          (term-char-mode)
+          (switch-to-buffer (current-buffer) nil t)))
+      (set-window-margins nil 1 1)
+      (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh)))))
+
+;; ---------------------------------------------------------------------------
+;; Clipboard
+;; ---------------------------------------------------------------------------
+
+(defvar emacs-os-clipboard--origin nil "Buffer to paste into.")
 
 (defun emacs-os-clipboard-capture ()
-  "Push latest kill-ring item into workspace Smart Clipboard history."
-  (when (and kill-ring (emacs-os-daemon-ready-p))
-    (let ((txt (substring-no-properties (car kill-ring))))
-      (when (and (> (length txt) 0) (< (length txt) 32768))
-        (emacs-os-rpc-safe "clipboard.push" `((text . ,txt)))))))
+  "Add the text copied last to the history."
+  (when (and (emacs-os-daemon-ready-p) (not (equal (emacs-os-policy 'clipboard_mode) "disabled")))
+    (when-let* ((text (ignore-errors (substring-no-properties (current-kill 0 t)))))
+      (when (< 0 (length text) 32768)
+        (emacs-os-rpc-safe "clipboard.push" `((text . ,text)))))))
+
+(defun emacs-os-clipboard--after-copy (text &rest _)
+  "Remember TEXT, which was just copied."
+  (when (and (emacs-os-daemon-ready-p) (< 0 (length text) 32768))
+    (run-with-idle-timer 0.5 nil #'emacs-os-clipboard-capture)))
+
+(advice-add 'kill-new :after #'emacs-os-clipboard--after-copy)
 
 (defun emacs-os-clipboard-open ()
-  "Open Smart Clipboard History (25 entries, pin/delete/paste)."
+  "Show what was copied; choose something to paste it."
   (interactive)
+  (unless (derived-mode-p 'emacs-os-view-mode)
+    (setq emacs-os-clipboard--origin (and (not buffer-read-only) (current-buffer))))
   (emacs-os-clipboard-capture)
-  (let ((entries (emacs-os-rpc-safe "clipboard.list"))
-        (buf (get-buffer-create "*Emacs OS Clipboard*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Smart Clipboard History (in-memory, wiped on sign-out)\n\n  "
-                            'face 'emacs-os-title-face))
-        (insert-text-button " Clear All " 'face 'emacs-os-danger-face
-                            'action (lambda (_) (emacs-os-rpc "clipboard.clear") (emacs-os-clipboard-open)))
-        (insert "\n\n")
-        (if (null entries)
-            (insert (propertize "  Clipboard history is empty.\n" 'face 'emacs-os-muted-face))
-          (dolist (e entries)
-            (let* ((cid (alist-get 'id e))
-                   (txt (alist-get 'text e))
-                   (pinned (alist-get 'pinned e))
-                   (preview (truncate-string-to-width
-                             (replace-regexp-in-string "[\r\n]+" " " txt) 56 nil nil "...")))
-              (insert (propertize (if pinned "  [PIN] " "  [   ] ") 'face 'emacs-os-warning-face))
-              (insert (format "%-58s  " preview))
-              (insert-text-button "[Copy]" 'face 'emacs-os-button-face
-                                  'action (lambda (_) (kill-new txt) (message "Copied to clipboard.")))
-              (insert " ")
-              (insert-text-button "[Pin]" 'face 'emacs-os-button-face
-                                  'action (lambda (_) (emacs-os-rpc "clipboard.pin" `((id . ,cid))) (emacs-os-clipboard-open)))
-              (insert " ")
-              (insert-text-button "[Del]" 'face 'emacs-os-danger-face
-                                  'action (lambda (_) (emacs-os-rpc "clipboard.delete" `((id . ,cid))) (emacs-os-clipboard-open)))
-              (insert "\n"))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Clipboard*" #'emacs-os-clipboard--render :max-width 130))
+
+(defun emacs-os-clipboard--use (text)
+  "Copy TEXT and paste it where the user came from."
+  (kill-new text)
+  (if (not (buffer-live-p emacs-os-clipboard--origin))
+      (message "Copied.")
+    (emacs-os-ui-visit emacs-os-clipboard--origin)
+    (barf-if-buffer-read-only)
+    (insert text)))
+
+(defun emacs-os-clipboard--render ()
+  "Fill the clipboard history."
+  (let ((entries (emacs-os-rpc "clipboard.list")))
+    (emacs-os-ui-insert-header 'clipboard "Clipboard"
+                               (if (buffer-live-p emacs-os-clipboard--origin)
+                                   (format "Choose a text to paste it into %s" (buffer-name emacs-os-clipboard--origin))
+                                 "The last 25 texts you copied; choose one to copy it again"))
+    (if (null entries)
+        (emacs-os-ui-insert-empty 'clipboard "Nothing copied yet" "The history is only kept until you sign out or quit.")
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "Clear" 'trash (lambda () (emacs-os-rpc "clipboard.clear") (emacs-os-ui-refresh))))
+      (insert "\n")
+      (dolist (e entries)
+        (let ((id (alist-get 'id e)) (text (alist-get 'text e)) (pinned (alist-get 'pinned e)))
+          (emacs-os-ui-insert-row
+           `((,text :flex 1 :icon ,(if pinned '(star amber "*") '(clipboard muted "·"))))
+           :id id :data e :action (lambda () (emacs-os-clipboard--use text))
+           :controls (list (emacs-os-ui-link (if pinned "Unpin" "Pin")
+                                             (lambda () (emacs-os-rpc "clipboard.pin" `((id . ,id))) (emacs-os-ui-refresh)))
+                           (emacs-os-ui-link "Delete"
+                                             (lambda () (emacs-os-rpc "clipboard.delete" `((id . ,id))) (emacs-os-ui-refresh))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Task Manager
+;; ---------------------------------------------------------------------------
 
 (defun emacs-os-taskman-open ()
-  "Open Workspace Task Manager (workspace-scoped processes and metrics)."
+  "Show what is running and what is open."
   (interactive)
-  (let ((metrics (emacs-os-rpc-safe "system.metrics"))
-        (running (emacs-os-rpc-safe "apps.running"))
-        (buf (get-buffer-create "*Emacs OS Task Manager*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Workspace Task Manager\n\n" 'face 'emacs-os-title-face))
-        (when metrics
-          (insert (format "  Emacs PID: %d   Daemon PID: %s   Uptime: %ss   Enclave Size: %.1f KB\n\n"
-                          (emacs-pid)
-                          (alist-get 'daemon_pid metrics)
-                          (alist-get 'uptime_seconds metrics)
-                          (/ (float (or (alist-get 'workspace_bytes metrics) 0)) 1024.0))))
-        (insert (propertize "  Managed Portable Apps:\n" 'face 'emacs-os-subtitle-face))
-        (if (null running)
-            (insert (propertize "   (No external managed apps running)\n" 'face 'emacs-os-muted-face))
-          (dolist (p running)
-            (let ((aid (alist-get 'app_id p)))
-              (insert (format "   • %-20s PID=%s alive=%s  " aid (alist-get 'pid p) (alist-get 'alive p)))
-              (insert-text-button "[End Task]" 'face 'emacs-os-danger-face
-                                  'action (lambda (_) (emacs-os-rpc "apps.stop" `((app_id . ,aid))) (emacs-os-taskman-open)))
-              (insert "\n"))))
-        (insert (propertize "\n  Open Workspace Buffers:\n" 'face 'emacs-os-subtitle-face))
-        (dolist (b (cl-remove-if (lambda (x) (string-prefix-p " " (buffer-name x))) (buffer-list)))
-          (insert (format "   • %-34s %8d chars\n" (buffer-name b) (buffer-size b))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Task Manager*" #'emacs-os-taskman--render :max-width 130))
+
+(defun emacs-os-taskman--render ()
+  "Fill the Task Manager."
+  (let* ((metrics (emacs-os-rpc "system.metrics"))
+         (running (seq-filter (lambda (p) (alist-get 'alive p)) (emacs-os-rpc "apps.running")))
+         (webs (seq-filter (lambda (w) (alist-get 'alive w)) (emacs-os-rpc-safe "webview.list")))
+         (memory (alist-get 'rss (process-attributes (emacs-pid))))
+         (uptime (or (alist-get 'uptime_seconds metrics) 0)))
+    (emacs-os-ui-insert-header 'activity "Task Manager" nil)
+    (emacs-os-ui-insert-fields
+     `(("Running for" . ,(format-seconds "%h h %m min" uptime))
+       ,@(and memory `(("Memory of Emacs OS" . ,(emacs-os-files--human-size (* 1024 memory)))))
+       ("Size of the workspace" . ,(emacs-os-files--human-size (alist-get 'workspace_bytes metrics)))
+       ("Processes" . ,(format "%d (Emacs), %s (service)" (emacs-pid) (alist-get 'daemon_pid metrics)))))
+    (emacs-os-ui-insert-heading "Programs and web windows")
+    (unless (or running webs) (emacs-os-ui-insert-note "None."))
+    (dolist (p running)
+      (let ((id (alist-get 'app_id p)))
+        (emacs-os-ui-insert-row `((,id :flex 1 :icon (apps accent "·")) (,(format "process %s" (alist-get 'pid p)) :width 18 :from 50 :face emacs-os-muted-face))
+                                :id id :data p
+                                :controls (list (emacs-os-ui-link "End" (lambda () (emacs-os-rpc "apps.stop" `((app_id . ,id))) (emacs-os-ui-refresh))
+                                                                  :danger t)))))
+    (dolist (w webs)
+      (let ((id (alist-get 'id w)))
+        (emacs-os-ui-insert-row `((,(or (alist-get 'title w) (alist-get 'url w)) :flex 1 :icon (web accent "·")))
+                                :id id :data w
+                                :controls (list (emacs-os-ui-link "Close" (lambda () (emacs-os-rpc "webview.close" `((id . ,id))) (emacs-os-ui-refresh)))))))
+    (emacs-os-ui-insert-heading "Open files")
+    (let ((files (seq-filter #'buffer-file-name (buffer-list))))
+      (unless files (emacs-os-ui-insert-note "None."))
+      (dolist (b files)
+        (emacs-os-ui-insert-row
+         `((,(buffer-name b) :flex 1 :icon (file muted "·"))
+           (,(if (buffer-modified-p b) "not saved" "") :width 10 :face emacs-os-warning-face)
+           (,(emacs-os-files--human-size (buffer-size b)) :width 9 :align right :from 50 :face emacs-os-muted-face))
+         :id (buffer-name b) :data b :action (lambda () (emacs-os-ui-visit b))
+         :controls (list (emacs-os-ui-link "Close" (lambda () (kill-buffer b) (emacs-os-ui-refresh)))))))))
+
+;; ---------------------------------------------------------------------------
+;; App Catalog
+;; ---------------------------------------------------------------------------
 
 (defun emacs-os-store-open ()
-  "Open the Portable FLOSS App Store (SHA-256 verified downloads)."
+  "Show the free programs that can be added."
   (interactive)
-  (let ((catalog (emacs-os-rpc-safe "apps.catalog"))
-        (buf (get-buffer-create "*Emacs OS App Store*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Portable App Store (SHA-256 Verified FLOSS Catalog)\n\n" 'face 'emacs-os-title-face))
-        (dolist (a catalog)
-          (insert (propertize (format "  ▸ %s (%s)  -  %s\n"
-                                      (alist-get 'name a) (alist-get 'version a) (alist-get 'category a))
-                              'face 'emacs-os-card-header-face))
-          (insert (propertize (format "    %s | License: %s | %s\n\n"
-                                      (alist-get 'description a) (alist-get 'license a) (alist-get 'homepage a))
-                              'face 'emacs-os-muted-face)))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS App Catalog*" #'emacs-os-store--render :max-width 130))
+
+(defun emacs-os-store--render ()
+  "Fill the App Catalog."
+  (let ((catalog (emacs-os-rpc "apps.catalog")) (category nil))
+    (emacs-os-ui-insert-header 'apps "App Catalog" "Free programs that need no installation, from the releases of their makers")
+    (dolist (app (sort (copy-sequence catalog)
+                       (lambda (a b) (string-lessp (alist-get 'category a) (alist-get 'category b)))))
+      (unless (equal category (alist-get 'category app))
+        (setq category (alist-get 'category app))
+        (emacs-os-ui-insert-heading category))
+      (let* ((id (alist-get 'id app)) (name (alist-get 'name app))
+             (busy (assoc "apps.install" (seq-filter (lambda (c) (equal (alist-get 'app_id (cdr c)) id)) emacs-os-ui--running)))
+             (home (alist-get 'homepage app)) (view (current-buffer)))
+        (emacs-os-ui-insert-row
+         `((,name :width 18 :icon (apps ,(if (alist-get 'path app) 'success 'muted) "·") :face (:weight semi-bold))
+           (,(alist-get 'description app) :flex 1 :from 50)
+           (,(alist-get 'license app) :width 14 :from 100 :face emacs-os-muted-face))
+         :id id :data app :tail 22
+         :controls
+         (list (cond (busy (propertize "Installing..." 'face 'emacs-os-muted-face))
+                     ((alist-get 'path app)
+                      (if (alist-get 'gui app)
+                          (emacs-os-ui-link "Start" (lambda ()
+                                                      (emacs-os-rpc "apps.launch" `((app_id . ,id)))
+                                                      (message "Started %s." name)))
+                        (propertize "In Terminal" 'face 'emacs-os-muted-face)))
+                     ((alist-get 'repo app)
+                      (emacs-os-ui-link "Install" (lambda () (emacs-os-store--install id name home view)))))
+               (emacs-os-ui-link "Website" (lambda () (emacs-os-open-url home)))))))
+    (insert "\n")
+    (emacs-os-ui-insert-note "Downloads are checked against the SHA-256 sum that GitHub publishes for them, and kept in the data folder of Emacs OS.")))
+
+(defun emacs-os-store--install (id name home view)
+  "Install program ID called NAME from HOME and update VIEW."
+  (when (yes-or-no-p (format "Download %s from its GitHub releases and install it (%s)? " name home))
+    (emacs-os-ui-async (format "Installing %s" name) "apps.install" `((app_id . ,id))
+                       (lambda (_)
+                         (emacs-os-ui-render view)
+                         (emacs-os-notify "App Catalog" (format "%s is installed" name) "" 'success))
+                       (lambda (text)
+                         (emacs-os-ui-render view)
+                         (emacs-os-notify "App Catalog" (format "%s was not installed" name) text 'error)))
+    (emacs-os-ui-render view)))
+
+;; ---------------------------------------------------------------------------
+;; Diagnostics
+;; ---------------------------------------------------------------------------
 
 (defun emacs-os-diagnostics-open ()
-  "Open the redacted Event & Diagnostics Viewer."
+  "Show recent events and problems."
   (interactive)
-  (let ((logs (emacs-os-rpc-safe "system.diagnostics.list"))
-        (buf (get-buffer-create "*Emacs OS Diagnostics*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Event & Diagnostics Viewer (Redacted)\n\n" 'face 'emacs-os-title-face))
-        (dolist (l logs)
-          (insert (format "  [%s] %-6s %-10s %s\n"
-                          (alist-get 'timestamp l)
-                          (upcase (or (alist-get 'level l) "INFO"))
-                          (alist-get 'source l)
-                          (alist-get 'message l))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Diagnostics*" #'emacs-os-diagnostics--render))
 
-(defun emacs-os-session-lock ()
-  "Lock the active user workspace."
-  (interactive)
-  (emacs-os-rpc-safe "session.lock")
-  (let ((buf (get-buffer-create "*Emacs OS Lock Screen*")))
-    (delete-other-windows)
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n\n   Workspace Locked\n\n   " 'face 'emacs-os-title-face))
-        (insert-text-button " Unlock Workspace " 'face 'emacs-os-button-face
-                            'action (lambda (_)
-                                      (let ((acct (read-string "Confirm account (e.g. local@workspace): ")))
-                                        (emacs-os-rpc "session.unlock" `((account . ,acct)))
-                                        (emacs-os-dashboard-open))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+(defun emacs-os-diagnostics--render ()
+  "Fill the list of events."
+  (let ((events (reverse (emacs-os-rpc "system.diagnostics.list"))))
+    (emacs-os-ui-insert-header 'activity "Diagnostics" "Recent events, without private data")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Copy all" 'clipboard
+                       (lambda ()
+                         (kill-new (mapconcat (lambda (e) (format "%s %s %s: %s" (alist-get 'timestamp e) (alist-get 'level e)
+                                                                  (alist-get 'source e) (alist-get 'message e)))
+                                              events "\n"))
+                         (message "Copied.")))
+     (emacs-os-ui-pill "Clear" 'trash (lambda () (emacs-os-rpc "system.diagnostics.clear") (emacs-os-ui-refresh))))
+    (insert "\n")
+    (if (null events)
+        (emacs-os-ui-insert-note "Nothing happened.")
+      (dolist (e events)
+        (let ((level (or (alist-get 'level e) "info")))
+          (emacs-os-ui-insert-row
+           `((,(emacs-os-ui-when (alist-get 'timestamp e)) :width 9 :face emacs-os-muted-face)
+             (,level :width 9 :face ,(pcase (downcase level) ("error" 'emacs-os-danger-face) ((or "warn" "warning") 'emacs-os-warning-face)
+                                            (_ 'emacs-os-muted-face)))
+             (,(alist-get 'source e) :width 12 :from 80 :face emacs-os-accent-face)
+             (,(alist-get 'message e) :flex 1))
+           :id (alist-get 'id e) :data e :action (lambda () (message "%s" (alist-get 'message e)))))))))
 
-(defun emacs-os-session-signout ()
-  "Sign out of the active user session (ephemeral sessions are wiped)."
-  (interactive)
-  (when (yes-or-no-p "Sign out of current workspace session? ")
-    (let ((res (emacs-os-rpc-safe "session.signout")))
-      (emacs-os-notify "Session" "Signed out"
-                       (if (alist-get 'wiped res) "Ephemeral session wiped cleanly." "Remembered profile preserved.")
-                       'info))))
+;; ---------------------------------------------------------------------------
+;; Settings
+;; ---------------------------------------------------------------------------
+
+(defvar emacs-os-update--found nil "Result of the last search for an update.")
 
 (defun emacs-os-settings-open ()
-  "Open Settings, Personalization, Policy, and Updates."
+  "Show the settings."
   (interactive)
-  (let ((pol (emacs-os-rpc-safe "system.policy.get"))
-        (buf (get-buffer-create "*Emacs OS Settings*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (erase-buffer)
-        (insert (propertize "\n  Emacs OS Settings\n\n" 'face 'emacs-os-title-face))
-        (insert (format "  Theme: %s   Night Light: %s   Keybinding Profile: %s\n\n  "
-                        emacs-os-current-theme
-                        (if emacs-os-night-light-enabled "ON" "OFF")
-                        (if (boundp 'emacs-os-keymap-profile) emacs-os-keymap-profile 'cua)))
-        (insert-text-button " Cycle Theme " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-cycle-theme) (emacs-os-settings-open)))
-        (insert "  ")
-        (insert-text-button " Microsoft / Google Accounts " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-accounts-open)))
-        (insert "  ")
-        (insert-text-button " Toggle Night Light " 'face 'emacs-os-button-face
-                            'action (lambda (_) (emacs-os-toggle-night-light) (emacs-os-settings-open)))
-        (insert "  ")
-        (insert-text-button " Keybinding Profile " 'face 'emacs-os-button-face
-                            'action (lambda (_) (call-interactively #'emacs-os-select-keymap-profile) (emacs-os-settings-open)))
-        (insert "  ")
-        (insert-text-button " Check Updates " 'face 'emacs-os-button-face
-                            'action (lambda (_)
-                                      (let ((u (emacs-os-rpc-safe "system.update.check")))
-                                        (emacs-os-notify "Updates" "Release Check"
-                                                         (if u (format "Current %s, Latest %s"
-                                                                       (alist-get 'current_version u)
-                                                                       (alist-get 'latest_version u))
-                                                           "Offline or no release published yet.")
-                                                         'info))))
-        (insert "\n\n")
-        (insert (propertize "  Active Workspace Policy (policy.json):\n" 'face 'emacs-os-subtitle-face))
-        (dolist (kv pol)
-          (insert (format "   • %-24s : %s\n" (car kv) (cdr kv))))
-        (goto-char (point-min))))
-    (switch-to-buffer buf)))
+  (emacs-os-ui-show "*Emacs OS Settings*" #'emacs-os-settings--render :max-width 120))
+
+(defun emacs-os-settings--render ()
+  "Fill the settings."
+  (let* ((status (emacs-os-rpc "session.status"))
+         (policy (emacs-os-rpc "system.policy.get"))
+         (then (lambda (f) (lambda () (funcall f) (emacs-os-ui-render "*Emacs OS Settings*")))))
+    (emacs-os-ui-insert-header 'settings "Settings")
+    (emacs-os-ui-insert-heading "Appearance")
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (mapcar (lambda (theme)
+               (emacs-os-ui-pill (cdr theme) nil (lambda () (emacs-os-apply-theme (car theme)) (message "Theme: %s" (cdr theme)))
+                                 :primary (eq (car theme) emacs-os-current-theme)))
+             emacs-os-theme-names))
+    (insert "\n")
+    (emacs-os-ui-insert-check "Night Light: warmer colors for the evening" emacs-os-night-light-enabled #'emacs-os-toggle-night-light)
+    (emacs-os-ui-insert-check "Rail with the apps at the left edge" (emacs-os-state-get 'rail t) (funcall then #'emacs-os-sidebar-toggle))
+    (when (display-graphic-p)
+      (insert "\n")
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "Smaller" nil #'emacs-os-scale-decrease :key "Ctrl+-")
+       (emacs-os-ui-pill (format "%d%%" (emacs-os-zoom-percent)) nil #'emacs-os-scale-reset)
+       (emacs-os-ui-pill "Larger" nil #'emacs-os-scale-increase :key "Ctrl+=")))
+    (emacs-os-ui-insert-heading "Keyboard")
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (mapcar (lambda (profile)
+               (emacs-os-ui-pill (cdr profile) nil (funcall then (lambda () (emacs-os-select-keymap-profile (car profile))))
+                                 :primary (eq (car profile) emacs-os-keymap-profile)))
+             emacs-os-keymap-profiles)
+     (emacs-os-ui-pill "Show shortcuts" 'keyboard #'emacs-os-shortcuts-open :key "F1"))
+    (emacs-os-ui-insert-heading "Notifications and weather")
+    (insert "\n")
+    (emacs-os-ui-insert-check "Do Not Disturb: collect notifications without showing them" emacs-os-focus-assist
+                              (funcall then #'emacs-os-toggle-focus-assist))
+    (insert "\n")
+    (emacs-os-ui-insert-pills (emacs-os-ui-pill "Place for the weather" 'weather #'emacs-os-weather-set-place))
+    (emacs-os-ui-insert-heading "Security")
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill (if (alist-get 'has_pin status) "Change or remove PIN" "Set a PIN") 'lock #'emacs-os-session-set-pin)
+     (emacs-os-ui-pill "Lock now" nil #'emacs-os-session-lock)
+     (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open))
+    (insert "\n")
+    (emacs-os-ui-insert-note
+     (if (alist-get 'has_pin status)
+         "The PIN is asked for after locking and after a restart. It does not encrypt the files."
+       "Without a PIN, locking only hides the screen."))
+    (emacs-os-ui-insert-heading "About")
+    (insert "\n")
+    (emacs-os-ui-insert-fields
+     `(("Version" . ,(if (fboundp 'emacs-os-version) (emacs-os-version) (or emacs-os-daemon-version "")))
+       ("Workspace" . ,(or (alist-get 'account (alist-get 'active status)) ""))
+       ("Files are in" . ,(or (alist-get 'workspace_root (alist-get 'active status)) ""))
+       ,@(emacs-os-settings--policy-fields policy)))
+    (insert "\n")
+    (emacs-os-ui-insert-pills
+     (emacs-os-ui-pill "Look for an update" nil #'emacs-os-update-check)
+     (emacs-os-ui-pill "Diagnostics" 'activity #'emacs-os-diagnostics-open)
+     (emacs-os-ui-pill "Recovery" 'history #'emacs-os-recovery-open))
+    (when emacs-os-update--found
+      (insert "\n")
+      (if (alist-get 'update_available emacs-os-update--found)
+          (progn
+            (emacs-os-ui-insert-note (format "Version %s is available." (alist-get 'latest_version emacs-os-update--found)) 'emacs-os-success-face)
+            (insert "\n")
+            (emacs-os-ui-insert-pills
+             (emacs-os-ui-pill "Download it" nil #'emacs-os-update-download :primary t)
+             (emacs-os-ui-pill "What is new" 'web (lambda () (emacs-os-open-url (alist-get 'release_url emacs-os-update--found))))))
+        (emacs-os-ui-insert-note "This is the latest version.")))))
+
+(defun emacs-os-settings--policy-fields (policy)
+  "Return the rules in POLICY that restrict something, for the user to know."
+  (delq nil
+        (list (when (> (or (alist-get 'idle_lock_minutes policy) 0) 0)
+                (cons "Policy" (format "locks after %d minutes" (alist-get 'idle_lock_minutes policy))))
+              (when (equal (alist-get 'file_import policy) "block") (cons "Policy" "files cannot be added"))
+              (when (equal (alist-get 'file_export policy) "block") (cons "Policy" "files cannot be saved elsewhere"))
+              (when (equal (alist-get 'weather policy) "block") (cons "Policy" "no weather"))
+              (unless (alist-get 'allow_added_webapps policy) (cons "Policy" "web apps cannot be added"))
+              (unless (equal (alist-get 'clipboard_mode policy) "bidirectional")
+                (cons "Policy" (format "clipboard: %s" (alist-get 'clipboard_mode policy)))))))
+
+(defun emacs-os-update-check ()
+  "Look for a newer version."
+  (interactive)
+  (emacs-os-ui-async "Looking for an update" "system.update.check" nil
+                     (lambda (result)
+                       (setq emacs-os-update--found result)
+                       (if (get-buffer-window "*Emacs OS Settings*")
+                           (emacs-os-ui-render "*Emacs OS Settings*")
+                         (message "Latest version: %s" (alist-get 'latest_version result))))))
+
+(defun emacs-os-update--asset ()
+  "Return the file of the found release for this computer."
+  (let ((pattern (pcase system-type
+                   ('windows-nt "windows.*\\.exe\\'")
+                   ('darwin (if (string-match-p "\\`\\(?:aarch64\\|arm64\\)" system-configuration) "macos.*\\(?:arm64\\|aarch64\\)" "macos.*x86_64"))
+                   (_ "linux.*x86_64"))))
+    (seq-find (lambda (a) (string-match-p pattern (alist-get 'name a))) (alist-get 'assets emacs-os-update--found))))
+
+(defun emacs-os-update-download ()
+  "Download the version that was found and check it."
+  (interactive)
+  (let ((asset (emacs-os-update--asset))
+        (sums (seq-find (lambda (a) (string-match-p "SHA256SUMS" (alist-get 'name a))) (alist-get 'assets emacs-os-update--found))))
+    (if (not (and asset sums))
+        (progn (message "This release has no file for this computer.")
+               (emacs-os-open-url (alist-get 'release_url emacs-os-update--found)))
+      (when (yes-or-no-p (format "Download %s (%s)? " (alist-get 'name asset)
+                                 (emacs-os-files--human-size (alist-get 'size asset))))
+        (emacs-os-ui-async "Downloading the update" "system.update.stage"
+                           `((binary_url . ,(alist-get 'browser_download_url asset))
+                             (sums_url . ,(alist-get 'browser_download_url sums))
+                             (asset_name . ,(alist-get 'name asset)))
+                           (lambda (result)
+                             (emacs-os-notify "Update" "Downloaded and checked"
+                                              (format "To use it, quit Emacs OS and replace the program file with %s."
+                                                      (alist-get 'staged_path result))
+                                              'success)))))))
 
 (provide 'emacs-os-apps)
 ;;; emacs-os-apps.el ends here

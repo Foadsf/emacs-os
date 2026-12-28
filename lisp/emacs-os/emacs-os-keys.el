@@ -1,259 +1,274 @@
-;;; emacs-os-keys.el --- Intuitive Windows 10 & macOS keybindings + Emacs/Modal profiles -*- lexical-binding: t; -*-
+;;; emacs-os-keys.el --- Keyboard shortcuts -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Free Software Foundation, Inc.
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Default `cua' profile matches Windows 10 and Apple macOS muscle memory
-;; (both Ctrl and Cmd/Super bindings active out of the box), with 1-click
-;; toggle to classic `emacs' or `modal' profiles.
+;; One table is the source of both the key bindings and the list that F1
+;; shows, so the two cannot disagree.  The default profile has the shortcuts
+;; people know from Windows and, with Cmd, from macOS.
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'cua-base)
 (require 'delsel)
 (require 'emacs-os-theme)
+(require 'emacs-os-ui)
+(require 'emacs-os-state)
+(require 'emacs-os-files)
 (require 'emacs-os-workspaces)
+(require 'emacs-os-media)
+
+(defvar viper-inhibit-startup-message)
+(defvar viper-expert-level)
+(defvar viper-mode)
+(declare-function viper-mode "viper")
+(declare-function viper-go-away "viper")
+(declare-function emacs-os-dashboard-open "emacs-os-dashboard")
+
+(defconst emacs-os-keymap-profiles
+  '((cua . "Windows and macOS") (emacs . "Emacs") (modal . "Vi"))
+  "Keyboard profiles and what they are called.")
 
 (defvar emacs-os-keymap-profile 'cua
-  "Active ergonomic keybinding profile: `cua' (Win10/macOS default), `emacs', or `modal'.")
+  "Active keyboard profile, a key of `emacs-os-keymap-profiles'.")
 
 (defconst emacs-os-shortcuts-sections
-  '(("Essentials (Windows 10 & macOS)"
-     ("Ctrl+K / Cmd+K"       . "Search & Command Palette (Spotlight)")
-     ("Ctrl+C / Cmd+C"       . "Copy")
-     ("Ctrl+X / Cmd+X"       . "Cut")
-     ("Ctrl+V / Cmd+V"       . "Paste")
-     ("Ctrl+Shift+V"         . "Clipboard History")
-     ("Ctrl+A / Cmd+A"       . "Select All")
-     ("Ctrl+Z / Cmd+Z"       . "Undo")
-     ("Ctrl+Y / Cmd+Shift+Z" . "Redo")
-     ("Ctrl+F / Cmd+F"       . "Find")
-     ("Ctrl+H / Cmd+Opt+F"   . "Find & Replace")
-     ("Esc"                  . "Cancel / Close Drawer"))
-    ("Files, Tabs & Apps"
-     ("Ctrl+N / Cmd+N"       . "New Note / Document")
-     ("Ctrl+O / Cmd+O"       . "Open File")
-     ("Ctrl+P / Cmd+P"       . "Quick Find Workspace File")
-     ("Ctrl+S / Cmd+S"       . "Save")
-     ("Ctrl+Shift+S"         . "Save As")
-     ("Ctrl+W / Cmd+W"       . "Close Current Window / View")
-     ("Ctrl+T / Cmd+T"       . "New Virtual Desktop")
-     ("Ctrl+, / Cmd+,"       . "Settings")
-     ("Ctrl+Q / Cmd+Q"       . "Quit Emacs OS"))
-    ("Media, Docs, Editor & Display"
-     ("Ctrl+B / Cmd+B"       . "Toggle Left Navigation Rail")
-     ("Ctrl+F11 / S-F11"     . "Music Player / Play-Pause")
-     ("Alt+F11"              . "Next Music Track")
-     ("Ctrl+/"               . "Toggle Line / Region Comment")
-     ("Ctrl+L"               . "Go to Line or Line:Col")
-     ("Alt+F1"               . "Code Outline / Definitions")
-     ("Alt+Up"               . "Expand Semantic Selection")
-     ("Alt+1..8 / Cmd+1..8"  . "Switch Virtual Desktop 1..8")
-     ("Ctrl+Tab"             . "Switch Open Window / App")
-     ("Ctrl+Alt+Left/Right"  . "Tile Left / Right Halves")
-     ("Ctrl+Alt+Up / Down"   . "Maximize / Restore Layout")
-     ("Ctrl+Alt+3 / 4"       . "Tile Thirds / 2x2 Quarters")
-     ("Ctrl+= / - / 0"       . "Zoom In / Out / Reset")
-     ("F11 / Cmd+Ctrl+F"     . "Toggle Fullscreen")
-     ("Ctrl+Alt+C"           . "Assistant Drawer")
-     ("Ctrl+Alt+A"           . "Action Center")
-     ("F1 / Ctrl+Alt+/"      . "Keyboard Shortcuts")))
-  "Grouped canonical shortcuts reference.")
+  '(("Essentials"
+     ("C-k" "s-k" emacs-os-palette-open "Search files, apps and commands")
+     ("C-c" "s-c" nil "Copy")
+     ("C-x" "s-x" nil "Cut")
+     ("C-v" "s-v" nil "Paste")
+     ("C-S-v" "s-V" emacs-os-clipboard-open "Clipboard history" window)
+     ("C-a" "s-a" mark-whole-buffer "Select all")
+     ("C-z" "s-z" undo "Undo")
+     ("C-y" "s-Z" undo-redo "Redo")
+     ("C-f" "s-f" isearch-forward "Find")
+     ("C-h" "M-s-f" query-replace "Replace")
+     ("<escape>" "<escape>" emacs-os-smart-escape "Cancel, or close the drawer")
+     ("M-<left>" "M-<left>" emacs-os-ui-back "Back"))
+    ("Files"
+     ("C-n" "s-n" emacs-os-notes-new "New note")
+     ("C-o" "s-o" emacs-os-open-file "Open a file")
+     ("C-p" "s-p" emacs-os-search-files "Search in the text of all files")
+     ("C-s" "s-s" save-buffer "Save")
+     ("C-S-s" "s-S" write-file "Save as" window)
+     ("C-w" "s-w" emacs-os-close-current "Close")
+     ("C-q" "s-q" save-buffers-kill-terminal "Quit"))
+    ("Editor"
+     ("C-/" "s-/" emacs-os-editor-toggle-comment "Comment lines" window)
+     ("C-l" "s-l" emacs-os-editor-goto-line-col "Go to line")
+     ("M-<f1>" "M-<f1>" emacs-os-editor-outline "Outline")
+     ("M-<up>" "M-<up>" emacs-os-editor-expand-selection "Select more"))
+    ("Windows and desktops"
+     ("C-b" "s-b" emacs-os-sidebar-toggle "Show or hide the rail")
+     ("C-<tab>" "C-<tab>" emacs-os-quick-switcher "Switch to another window" window)
+     ("C-t" "s-t" emacs-os-new-workspace "New desktop")
+     ("M-1" "s-1" emacs-os-desktop-by-key "Desktop 1 (to 8)")
+     ("C-M-<left>" "C-M-<left>" emacs-os-tile-left "Left half")
+     ("C-M-<right>" "C-M-<right>" emacs-os-tile-right "Right half")
+     ("C-M-<up>" "C-M-<up>" emacs-os-tile-focus "Only this window")
+     ("C-M-<down>" "C-M-<down>" emacs-os-tile-restore "Arrangement before")
+     ("C-M-3" "C-M-3" emacs-os-tile-thirds "Three columns" window)
+     ("C-M-4" "C-M-4" emacs-os-tile-quarters "Four quarters" window)
+     ("<f11>" "C-s-f" emacs-os-toggle-fullscreen "Full screen" window))
+    ("System"
+     ("<f1>" "s-?" emacs-os-shortcuts-open "This list")
+     ("C-," "s-," emacs-os-settings-open "Settings" window)
+     ("C-M-a" "C-M-a" emacs-os-notifications-open "Notifications")
+     ("C-M-c" "C-M-c" emacs-os-assistant-open "Assistant")
+     ("C-=" "s-=" emacs-os-scale-increase "Larger" window)
+     ("C--" "s--" emacs-os-scale-decrease "Smaller" window)
+     ("C-0" "s-0" emacs-os-scale-reset "Normal size" window)
+     ("C-<f11>" "C-<f11>" emacs-os-music-open "Music")
+     ("S-<f11>" "S-<f11>" emacs-os-music-toggle "Play or pause")
+     ("M-<f11>" "M-<f11>" emacs-os-music-next "Next track"))
+    ("In every profile"
+     ("C-c k" "C-c k" emacs-os-palette-open "Search")
+     ("C-c h" "C-c h" emacs-os-dashboard-open "Home")
+     ("C-c f" "C-c f" emacs-os-files-open "Files")
+     ("C-c t" "C-c t" emacs-os-tasks-open "Tasks")
+     ("C-c s" "C-c s" emacs-os-settings-open "Settings")))
+  "Shortcuts: (KEY MAC-KEY COMMAND TEXT [window]).
+The command is nil where a mode handles the key.  `window' marks keys that
+terminals cannot send.")
+
+(defconst emacs-os-keys--more
+  '(("C-S-z" . undo-redo) ("C-S-p" . emacs-os-palette-open) ("s-P" . emacs-os-palette-open)
+    ("s-c" . kill-ring-save) ("s-x" . kill-region) ("s-v" . yank)
+    ("C-+" . emacs-os-scale-increase) ("s-+" . emacs-os-scale-increase) ("M-<f4>" . save-buffers-kill-terminal)
+    ;; What terminals send for Ctrl+/ and the like.
+    ("C-_" . emacs-os-editor-toggle-comment))
+  "Further keys of the default profile, which the list does not mention.")
+
+(defvar emacs-os-keys--originals nil
+  "Alist of the keys that were changed and what they did before.")
+
+(defun emacs-os-keys--bind (key command)
+  "Let KEY run COMMAND everywhere, and remember what it did before."
+  (unless (assoc key emacs-os-keys--originals)
+    (push (cons key (keymap-global-lookup key)) emacs-os-keys--originals))
+  (keymap-global-set key command))
+
+(defun emacs-os-keys--restore ()
+  "Give all changed keys back what they did before."
+  (pcase-dolist (`(,key . ,command) emacs-os-keys--originals)
+    (if command (keymap-global-set key command) (keymap-global-unset key)))
+  (setq emacs-os-keys--originals nil))
+
+(defun emacs-os-desktop-by-key ()
+  "Switch to the desktop with the number of the key."
+  (interactive)
+  (emacs-os-switch-workspace (- (event-basic-type last-command-event) ?0)))
+
+(defun emacs-os-open-file ()
+  "Choose a file of the workspace and open it."
+  (interactive)
+  (when-let* ((file (emacs-os-files-pick "Open: ")))
+    (emacs-os-open-enclave-file file)))
+
+(defun emacs-os--kill-file ()
+  "Close the current file or text; ask first if it has changes to save."
+  (when (and buffer-file-name (buffer-modified-p))
+    (pcase (emacs-os-ui-choose (format "Save the changes to %s? " (file-name-nondirectory buffer-file-name))
+                               '(("Save" . save) ("Do not save" . discard)))
+      ('save (save-buffer))
+      ('discard (set-buffer-modified-p nil))))
+  (kill-buffer (current-buffer)))
 
 (defun emacs-os-close-current ()
-  "Close the active window or return cleanly to Home Dashboard (Ctrl+W / Cmd+W)."
+  "Close this file, view, drawer or window."
   (interactive)
-  (let ((buf (current-buffer)))
+  (let ((window (selected-window)))
     (cond
-     ((window-parameter (selected-window) 'window-side)
-      (delete-window (selected-window)))
-     ((> (count-windows) 1)
-      (delete-window (selected-window)))
-     ((string= (buffer-name buf) "*Emacs OS Home*")
-      (message "Already on Home Dashboard (use Ctrl+Q / Cmd+Q to quit)."))
-     (t
-      (when (kill-buffer buf)
-        (when (fboundp 'emacs-os-dashboard-open)
-          (emacs-os-dashboard-open)))))))
+     ((minibufferp) (abort-recursive-edit))
+     ((eq (window-parameter window 'window-side) 'right) (emacs-os-ui-back))
+     ((or (window-parameter window 'window-side) (window-parameter window 'emacs-os-companion))
+      (select-window (emacs-os-ui-main-window)))
+     ((not (derived-mode-p 'emacs-os-view-mode))
+      (when (emacs-os--kill-file)
+        (emacs-os-ui-visit (window-buffer (emacs-os-ui-main-window)))))
+     ((cdr (seq-remove (lambda (w) (or (window-parameter w 'window-side) (window-parameter w 'emacs-os-companion)))
+                       (window-list nil 'nomini)))
+      (emacs-os-ui--close-companion window)
+      (delete-window window))
+     ((equal (buffer-name) "*Emacs OS Home*") (message "This is Home. Ctrl+Q quits."))
+     (t (emacs-os-ui-back)))))
 
 (defun emacs-os-smart-escape ()
-  "Single-press Escape: abort prompt, clear selection, or close side drawer."
+  "Give up a prompt, a selection or a drawer."
   (interactive)
-  (cond
-   ((minibuffer-window-active-p (selected-window))
-    (abort-recursive-edit))
-   ((use-region-p)
-    (deactivate-mark))
-   ((window-parameter (selected-window) 'window-side)
-    (delete-window (selected-window)))
-   (t
-    (keyboard-quit))))
+  (cond ((> (minibuffer-depth) 0) (abort-recursive-edit))
+        ((use-region-p) (deactivate-mark))
+        ((get-window-with-predicate (lambda (w) (eq (window-parameter w 'window-side) 'right)))
+         (delete-window (get-window-with-predicate (lambda (w) (eq (window-parameter w 'window-side) 'right))))
+         (select-window (emacs-os-ui-main-window)))
+        (t (keyboard-quit))))
 
-(defun emacs-os--bind-macos-super ()
-  "Bind macOS Cmd (Super `s-') conventions so Mac users feel immediately at home."
-  (global-set-key (kbd "s-c") #'kill-ring-save)
-  (global-set-key (kbd "s-x") #'kill-region)
-  (global-set-key (kbd "s-v") #'yank)
-  (global-set-key (kbd "s-a") #'mark-whole-buffer)
-  (global-set-key (kbd "s-z") #'undo)
-  (global-set-key (kbd "s-Z") #'undo-redo)
-  (global-set-key (kbd "s-s") #'save-buffer)
-  (global-set-key (kbd "s-S") #'write-file)
-  (global-set-key (kbd "s-o") #'find-file)
-  (global-set-key (kbd "s-p") #'emacs-os-search-files)
-  (global-set-key (kbd "s-n") #'emacs-os-notes-new)
-  (global-set-key (kbd "s-w") #'emacs-os-close-current)
-  (global-set-key (kbd "s-t") #'emacs-os-new-workspace)
-  (global-set-key (kbd "s-f") #'isearch-forward)
-  (global-set-key (kbd "M-s-f") #'query-replace)
-  (global-set-key (kbd "s-k") #'emacs-os-palette-open)
-  (global-set-key (kbd "s-b") #'emacs-os-sidebar-toggle)
-  (global-set-key (kbd "s-/") #'emacs-os-editor-toggle-comment)
-  (global-set-key (kbd "s-l") #'emacs-os-editor-goto-line-col)
-  (global-set-key (kbd "s-P") #'emacs-os-palette-open)
-  (global-set-key (kbd "s-,") #'emacs-os-settings-open)
-  (global-set-key (kbd "s-q") #'save-buffers-kill-terminal)
-  (global-set-key (kbd "s-=") #'emacs-os-scale-increase)
-  (global-set-key (kbd "s--") #'emacs-os-scale-decrease)
-  (global-set-key (kbd "s-0") #'emacs-os-scale-reset)
-  (global-set-key (kbd "C-s-f") #'emacs-os-toggle-fullscreen)
-  (global-set-key (kbd "s-?") #'emacs-os-shortcuts-open)
-  (dotimes (i 8)
-    (let ((n (1+ i)))
-      (global-set-key (kbd (format "s-%d" n))
-                      (lambda () (interactive) (emacs-os-switch-workspace n))))))
+(defun emacs-os-keys--terminal-escape (_map)
+  "Return the Escape key if it was pressed alone, else the prefix ESC."
+  (if (and (equal (this-single-command-keys) [?\e]) (sit-for 0.05 t))
+      [escape]
+    emacs-os-keys--escape-map))
+
+(defvar emacs-os-keys--escape-map nil "What terminals decode after ESC.")
+
+(defun emacs-os-keys--setup-terminal ()
+  "Tell the Escape key from sequences that start with it."
+  (unless (or (display-graphic-p) emacs-os-keys--escape-map)
+    (setq emacs-os-keys--escape-map (or (lookup-key input-decode-map [?\e]) (make-sparse-keymap)))
+    (define-key input-decode-map [?\e]
+                `(menu-item "" ,emacs-os-keys--escape-map :filter emacs-os-keys--terminal-escape))))
 
 (defun emacs-os-apply-keymap-profile (profile)
-  "Activate ergonomic keybinding PROFILE (`cua', `emacs', or `modal')."
+  "Use keyboard PROFILE."
+  (unless (assq profile emacs-os-keymap-profiles) (setq profile 'cua))
   (setq emacs-os-keymap-profile profile)
+  (emacs-os-state-put 'keyboard profile)
+  (emacs-os-keys--restore)
+  (when (bound-and-true-p viper-mode) (viper-go-away))
+  (cua-mode (if (eq profile 'cua) 1 -1))
+  (delete-selection-mode (if (eq profile 'emacs) -1 1))
+  (pcase-dolist (`(,section . ,rows) emacs-os-shortcuts-sections)
+    (pcase-dolist (`(,key ,mac-key ,command . ,_) rows)
+      (when (and command
+                 (or (eq profile 'cua) (equal section "In every profile")
+                     ;; Function keys and the keys with several modifiers do
+                     ;; not get in the way of the other profiles.
+                     (string-match-p "<f[0-9]+>\\|\\`C-M-\\|\\`C-<tab>" key)))
+        (emacs-os-keys--bind key command)
+        (when (string-match-p "s-" mac-key) (emacs-os-keys--bind mac-key command)))))
   (pcase profile
     ('cua
-     (cua-mode 1)
-     (delete-selection-mode 1)
-     (setq cua-keep-region-after-copy t
-           cua-auto-tabify-rectangles nil
-           shift-select-mode t)
-     ;; Windows 10 & modern desktop standard Ctrl shortcuts
-     (global-set-key (kbd "C-a") #'mark-whole-buffer)
-     (global-set-key (kbd "C-z") #'undo)
-     (global-set-key (kbd "C-y") #'undo-redo)
-     (global-set-key (kbd "C-S-z") #'undo-redo)
-     (global-set-key (kbd "C-s") #'save-buffer)
-     (global-set-key (kbd "C-S-s") #'write-file)
-     (global-set-key (kbd "C-o") #'find-file)
-     (global-set-key (kbd "C-p") #'emacs-os-search-files)
-     (global-set-key (kbd "C-n") #'emacs-os-notes-new)
-     (global-set-key (kbd "C-w") #'emacs-os-close-current)
-     (global-set-key (kbd "C-t") #'emacs-os-new-workspace)
-     (global-set-key (kbd "C-f") #'isearch-forward)
-     (global-set-key (kbd "C-h") #'query-replace)
-     (global-set-key (kbd "C-k") #'emacs-os-palette-open)
-     (global-set-key (kbd "C-b") #'emacs-os-sidebar-toggle)
-     (global-set-key (kbd "C-/") #'emacs-os-editor-toggle-comment)
-     (global-set-key (kbd "C-l") #'emacs-os-editor-goto-line-col)
-     (global-set-key (kbd "C-,") #'emacs-os-settings-open)
-     (global-set-key (kbd "C-q") #'save-buffers-kill-terminal)
-     (global-set-key (kbd "M-<f4>") #'save-buffers-kill-terminal)
-     (global-set-key (kbd "<escape>") #'emacs-os-smart-escape)
-     (define-key minibuffer-local-map (kbd "<escape>") #'abort-recursive-edit)
-     (define-key minibuffer-local-ns-map (kbd "<escape>") #'abort-recursive-edit)
-     (define-key minibuffer-local-completion-map (kbd "<escape>") #'abort-recursive-edit)
-     (define-key minibuffer-local-must-match-map (kbd "<escape>") #'abort-recursive-edit)
-     (define-key isearch-mode-map (kbd "C-f") #'isearch-repeat-forward)
-     (define-key isearch-mode-map (kbd "<escape>") #'isearch-abort)
-     (emacs-os--bind-macos-super))
-    ('emacs
-     (cua-mode -1)
-     (delete-selection-mode -1)
-     (global-set-key (kbd "C-a") #'move-beginning-of-line)
-     (global-set-key (kbd "C-z") #'suspend-frame)
-     (global-set-key (kbd "C-y") #'yank)
-     (global-set-key (kbd "C-s") #'isearch-forward)
-     (global-set-key (kbd "C-o") #'open-line)
-     (global-set-key (kbd "C-p") #'previous-line)
-     (global-set-key (kbd "C-n") #'next-line)
-     (global-set-key (kbd "C-w") #'kill-region)
-     (global-set-key (kbd "C-t") #'transpose-chars)
-     (global-set-key (kbd "C-f") #'forward-char)
-     (global-set-key (kbd "C-h") help-map)
-     (global-set-key (kbd "C-k") #'kill-line)
-     (global-set-key (kbd "C-q") #'quoted-insert))
+     (setq cua-keep-region-after-copy t shift-select-mode t)
+     (pcase-dolist (`(,key . ,command) emacs-os-keys--more) (emacs-os-keys--bind key command))
+     (dotimes (i 7)
+       (emacs-os-keys--bind (format "M-%d" (+ i 2)) #'emacs-os-desktop-by-key)
+       (emacs-os-keys--bind (format "s-%d" (+ i 2)) #'emacs-os-desktop-by-key))
+     (keymap-set minibuffer-local-map "<escape>" #'abort-recursive-edit)
+     (keymap-set isearch-mode-map "C-f" #'isearch-repeat-forward)
+     (keymap-set isearch-mode-map "<escape>" #'isearch-abort)
+     (emacs-os-keys--setup-terminal))
     ('modal
-     (cua-mode -1)
-     (delete-selection-mode 1)
-     (global-set-key (kbd "C-k") #'emacs-os-palette-open)
-     (global-set-key (kbd "C-b") #'emacs-os-sidebar-toggle)
-     (global-set-key (kbd "C-/") #'emacs-os-editor-toggle-comment)
-     (global-set-key (kbd "C-l") #'emacs-os-editor-goto-line-col)
-     (emacs-os--bind-macos-super)))
-
-  ;; Universal OS-level bindings available across all profiles (GUI + TUI safe)
-  (global-set-key (kbd "C-c k") #'emacs-os-palette-open)
-  (global-set-key (kbd "C-c h") #'emacs-os-dashboard-open)
-  (global-set-key (kbd "C-c f") #'emacs-os-files-open)
-  (global-set-key (kbd "C-c t") #'emacs-os-tasks-open)
-  (global-set-key (kbd "C-M-c") #'emacs-os-assistant-open)
-  (global-set-key (kbd "C-M-a") #'emacs-os-notifications-open)
-  (global-set-key (kbd "C-M-/") #'emacs-os-shortcuts-open)
-  (global-set-key (kbd "<f1>") #'emacs-os-shortcuts-open)
-  (global-set-key (kbd "M-<f1>") #'emacs-os-editor-outline)
-  (global-set-key (kbd "M-<up>") #'emacs-os-editor-expand-selection)
-  (global-set-key (kbd "C-<f11>") #'emacs-os-music-open)
-  (global-set-key (kbd "S-<f11>") #'emacs-os-music-toggle)
-  (global-set-key (kbd "M-<f11>") #'emacs-os-music-next)
-  (global-set-key (kbd "C-S-v") #'emacs-os-clipboard-open)
-  (global-set-key (kbd "C-S-p") #'emacs-os-palette-open)
-  (global-set-key (kbd "<C-tab>") #'emacs-os-quick-switcher)
-  (global-set-key (kbd "<f11>") #'emacs-os-toggle-fullscreen)
-  (global-set-key (kbd "C-M-<left>") #'emacs-os-tile-halves)
-  (global-set-key (kbd "C-M-<right>") #'emacs-os-tile-halves)
-  (global-set-key (kbd "C-M-<up>") #'emacs-os-tile-focus)
-  (global-set-key (kbd "C-M-<down>") #'emacs-os-tile-restore)
-  (global-set-key (kbd "C-M-3") #'emacs-os-tile-thirds)
-  (global-set-key (kbd "C-M-4") #'emacs-os-tile-quarters)
-  (global-set-key (kbd "C-=") #'emacs-os-scale-increase)
-  (global-set-key (kbd "C--") #'emacs-os-scale-decrease)
-  (global-set-key (kbd "C-0") #'emacs-os-scale-reset)
-  (dotimes (i 8)
-    (let ((n (1+ i)))
-      (global-set-key (kbd (format "M-%d" n))
-                      (lambda () (interactive) (emacs-os-switch-workspace n)))))
+     ;; Viper asks whether it may start, unless this is set before it loads.
+     (defvar viper-mode)
+     (setq viper-mode t)
+     (require 'viper)
+     (setq viper-inhibit-startup-message t viper-expert-level 5)
+     (viper-mode)))
   (force-mode-line-update t))
 
 (defun emacs-os-select-keymap-profile (profile)
-  "Interactively switch keybinding profile."
-  (interactive
-   (list (intern (completing-read "Keybinding profile (cua = Win10/macOS, emacs, modal): "
-                                  '("cua" "emacs" "modal") nil t))))
+  "Choose keyboard PROFILE."
+  (interactive (list (emacs-os-ui-choose "Keyboard: " (mapcar (lambda (p) (cons (cdr p) (car p))) emacs-os-keymap-profiles))))
   (emacs-os-apply-keymap-profile profile)
-  (message "Keybinding profile: %s" profile))
+  (message "Keyboard: %s" (alist-get profile emacs-os-keymap-profiles)))
+
+(defun emacs-os-keys-text (key)
+  "Return how KEY, like C-S-v, is written on the keyboard."
+  (let ((mac (eq system-type 'darwin)) (case-fold-search nil))
+    (mapconcat
+     (lambda (stroke)
+       (let ((out "") (rest stroke))
+         (while (string-match "\\`\\([CMSs]\\)-\\(.+\\)" rest)
+           (setq out (concat out (pcase (match-string 1 rest)
+                                   ("C" "Ctrl+") ("M" (if mac "Opt+" "Alt+")) ("S" "Shift+") ("s" "Cmd+")))
+                 rest (match-string 2 rest)))
+         (when (string-match-p "\\`[A-Z]\\'" rest) (setq out (concat out "Shift+")))
+         (concat out (pcase rest
+                       ("<escape>" "Esc") ("<left>" "Left") ("<right>" "Right") ("<up>" "Up") ("<down>" "Down") ("<tab>" "Tab")
+                       (_ (upcase (string-trim rest "<" ">")))))))
+     (split-string key " ") " ")))
 
 (defun emacs-os-shortcuts-open ()
-  "Display the clean, grouped Keyboard Shortcuts cheat sheet."
+  "Show the keyboard shortcuts."
   (interactive)
-  (let ((buf (get-buffer-create "*Emacs OS Shortcuts*")))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (special-mode)
-        (setq-local header-line-format nil)
-        (erase-buffer)
-        (insert (propertize "\n  Keyboard Shortcuts\n" 'face 'emacs-os-title-face))
-        (insert (propertize (format "  Profile: %s   (press Esc or q to close)\n\n"
-                                    (if (eq emacs-os-keymap-profile 'cua)
-                                        "Windows 10 / macOS (CUA)"
-                                      (symbol-name emacs-os-keymap-profile)))
-                            'face 'emacs-os-muted-face))
-        (dolist (sec emacs-os-shortcuts-sections)
-          (insert (propertize (format "  %s\n" (car sec)) 'face 'emacs-os-subtitle-face))
-          (dolist (row (cdr sec))
-            (insert "    "
-                    (propertize (format "%-22s" (car row)) 'face 'emacs-os-kbd-face)
-                    "  "
-                    (cdr row) "\n"))
-          (insert "\n"))
-        (goto-char (point-min))))
-    (display-buffer-in-side-window buf '((side . right) (window-width . 58)))))
+  (emacs-os-ui-drawer "*Emacs OS Shortcuts*" #'emacs-os-shortcuts--render :width 50))
+
+(defun emacs-os-shortcuts--render ()
+  "Fill the list of shortcuts."
+  (emacs-os-ui-insert-header 'keyboard "Keyboard shortcuts"
+                             (format "Profile: %s" (alist-get emacs-os-keymap-profile emacs-os-keymap-profiles)))
+  (emacs-os-ui-insert-pills
+   (emacs-os-ui-pill "Close" nil #'emacs-os-ui-back :key "Esc"))
+  (pcase-dolist (`(,section . ,rows) emacs-os-shortcuts-sections)
+    (let ((shown (seq-filter
+                  (lambda (row)
+                    (and (or (display-graphic-p) (not (memq 'window row)))
+                         ;; Only what works in this profile.
+                         (or (eq emacs-os-keymap-profile 'cua)
+                             (and (nth 2 row) (eq (keymap-global-lookup (car row)) (nth 2 row))))))
+                  rows)))
+      (when shown
+        (emacs-os-ui-insert-heading section)
+        (emacs-os-ui-insert-fields
+         (mapcar (lambda (row)
+                   (cons (nth 3 row)
+                         (propertize (emacs-os-keys-text (nth (if (eq system-type 'darwin) 1 0) row)) 'face '(:weight semi-bold))))
+                 shown)))))
+  (insert "\n")
+  (emacs-os-ui-insert-note "In lists: arrows move, Enter opens, Tab goes to the next button, q goes back."))
 
 (provide 'emacs-os-keys)
 ;;; emacs-os-keys.el ends here

@@ -76,6 +76,21 @@ pub struct RecoveryDraft {
     pub saved_at: String,
 }
 
+const LOCAL_ACCOUNT: &str = "local@workspace";
+const PIN_ROUNDS: std::num::NonZeroU32 = std::num::NonZeroU32::new(300_000).unwrap();
+
+#[derive(Serialize, Deserialize)]
+struct SavedSessions {
+    active: String,
+    sessions: Vec<SessionInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedPin {
+    salt: String,
+    hash: String,
+}
+
 pub struct EnclaveManager {
     pub data_root: PathBuf,
     pub sessions: HashMap<String, SessionInfo>,
@@ -90,9 +105,81 @@ impl EnclaveManager {
             sessions: HashMap::new(),
             active_slot: None,
         };
-        // Start with a ready-to-use local default workspace so users can live immediately without mandatory cloud login.
-        mgr.signin("local@workspace", Some("Local User"), true)?;
+        // Everybody who was signed in still is.
+        if let Ok(saved) = fs::read_to_string(mgr.sessions_path()) {
+            if let Ok(saved) = serde_json::from_str::<SavedSessions>(&saved) {
+                for s in saved.sessions {
+                    mgr.signin(&s.account, Some(&s.display_name), s.remember)?;
+                }
+                if mgr.sessions.contains_key(&saved.active) {
+                    mgr.active_slot = Some(saved.active);
+                }
+            }
+        }
+        // There is always a local workspace that needs no account.
+        if mgr.sessions.is_empty() {
+            mgr.signin(LOCAL_ACCOUNT, Some("Local User"), true)?;
+        }
+        mgr.save_sessions()?;
+        // Restarting must not get around the PIN.
+        if mgr.has_pin() {
+            mgr.lock()?;
+        }
         Ok(mgr)
+    }
+
+    fn sessions_path(&self) -> PathBuf {
+        self.data_root.join("sessions.json")
+    }
+
+    fn save_sessions(&self) -> Result<(), String> {
+        let saved = SavedSessions {
+            active: self.active_slot.clone().unwrap_or_default(),
+            sessions: self.sessions.values().cloned().collect(),
+        };
+        let raw = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+        atomic_write(&self.sessions_path(), raw.as_bytes())
+    }
+
+    fn pin_path(&self) -> Option<PathBuf> {
+        Some(self.slot_root(self.active_slot.as_deref()?).join(".enclave").join("pin.json"))
+    }
+
+    pub fn has_pin(&self) -> bool {
+        self.pin_path().is_some_and(|p| p.is_file())
+    }
+
+    fn pin_matches(&self, pin: &str) -> bool {
+        let Some(saved) = self.pin_path().and_then(|p| fs::read_to_string(p).ok()) else { return true };
+        let Ok(saved) = serde_json::from_str::<SavedPin>(&saved) else { return false };
+        let (Ok(salt), Ok(hash)) = (crate::mail::b64_decode(&saved.salt), crate::mail::b64_decode(&saved.hash)) else {
+            return false;
+        };
+        ring::pbkdf2::verify(ring::pbkdf2::PBKDF2_HMAC_SHA256, PIN_ROUNDS, &salt, pin.as_bytes(), &hash).is_ok()
+    }
+
+    /// Set, change or (with an empty NEW) remove the PIN of the active
+    /// account.  Returns whether there is one now.
+    pub fn set_pin(&mut self, current: &str, new: &str) -> Result<bool, String> {
+        self.require_unlocked()?;
+        if !self.pin_matches(current) {
+            return Err("The current PIN is not correct".into());
+        }
+        let path = self.pin_path().ok_or("No active session")?;
+        if new.is_empty() {
+            let _ = fs::remove_file(path);
+            return Ok(false);
+        }
+        if new.chars().count() < 4 {
+            return Err("Use at least 4 characters".into());
+        }
+        let salt: [u8; 16] = rand::random();
+        let mut hash = [0u8; 32];
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256, PIN_ROUNDS, &salt, new.as_bytes(), &mut hash);
+        let saved = SavedPin { salt: crate::mail::b64_encode(&salt), hash: crate::mail::b64_encode(&hash) };
+        let raw = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+        atomic_write(&path, raw.as_bytes())?;
+        Ok(true)
     }
 
     pub fn account_slot(account: &str) -> String {
@@ -114,6 +201,7 @@ impl EnclaveManager {
         }
         let slot = Self::account_slot(trimmed);
         let root = self.slot_root(&slot);
+        let is_new = !root.join("files").is_dir();
         fs::create_dir_all(root.join("files")).map_err(|e| e.to_string())?;
         fs::create_dir_all(root.join(".enclave").join("bin")).map_err(|e| e.to_string())?;
         fs::create_dir_all(root.join(".enclave").join("recovery")).map_err(|e| e.to_string())?;
@@ -121,7 +209,7 @@ impl EnclaveManager {
 
         // Seed a helpful Welcome note if workspace is brand new.
         let welcome = root.join("files").join("Welcome.org");
-        if !welcome.exists() {
+        if is_new {
             let _ = fs::write(
                 &welcome,
                 "#+TITLE: Welcome to Emacs OS\n\n* Quick Start\n- Press Ctrl+K (or C-c k) for the unified Command Palette & Search.\n- Press Alt+1..Alt+8 to switch virtual desktops.\n- Press Ctrl+Alt+C for the built-in Assistant drawer.\n- Press Ctrl+Alt+/ for the interactive keyboard shortcuts sheet.\n",
@@ -141,6 +229,7 @@ impl EnclaveManager {
         };
         self.sessions.insert(slot.clone(), info.clone());
         self.active_slot = Some(slot);
+        self.save_sessions()?;
         Ok(info)
     }
 
@@ -189,7 +278,13 @@ impl EnclaveManager {
         Ok(s.clone())
     }
 
-    pub fn unlock(&mut self, account_confirm: &str) -> Result<SessionInfo, String> {
+    /// With a PIN, the PIN unlocks.  Without one the lock only keeps people
+    /// from glancing at the screen, and naming the account unlocks.
+    pub fn unlock(&mut self, account_confirm: &str, pin: &str) -> Result<SessionInfo, String> {
+        let has_pin = self.has_pin();
+        if has_pin && !self.pin_matches(pin) {
+            return Err("Wrong PIN".to_string());
+        }
         let slot = self
             .active_slot
             .clone()
@@ -198,7 +293,7 @@ impl EnclaveManager {
             .sessions
             .get_mut(&slot)
             .ok_or_else(|| "Active session missing".to_string())?;
-        if !account_confirm.trim().eq_ignore_ascii_case(&s.account) {
+        if !has_pin && !account_confirm.trim().eq_ignore_ascii_case(&s.account) {
             return Err("Account confirmation mismatch".to_string());
         }
         s.locked = false;
@@ -212,6 +307,11 @@ impl EnclaveManager {
             .cloned()
             .ok_or_else(|| format!("Unknown session slot '{}'", slot))?;
         self.active_slot = Some(slot.to_string());
+        self.save_sessions()?;
+        // Another account's PIN holds for switching to it, too.
+        if self.has_pin() {
+            return self.lock();
+        }
         Ok(s)
     }
 
@@ -233,6 +333,10 @@ impl EnclaveManager {
         if self.active_slot.as_deref() == Some(target.as_str()) {
             self.active_slot = self.sessions.keys().next().cloned();
         }
+        if self.active_slot.is_none() {
+            self.signin(LOCAL_ACCOUNT, Some("Local User"), true)?;
+        }
+        self.save_sessions()?;
         Ok(!info.remember)
     }
 
@@ -801,7 +905,7 @@ mod tests {
         // Lock blocks fs ops
         mgr.lock().unwrap();
         assert_eq!(mgr.list_dir("").unwrap_err(), "SESSION_LOCKED");
-        mgr.unlock("guest@example.org").unwrap();
+        mgr.unlock("guest@example.org", "").unwrap();
 
         // Copy beside itself -> "notes (1).txt", then undo removes it
         let copied = mgr.copy_item("notes.txt", "").unwrap();
@@ -824,5 +928,35 @@ mod tests {
         let wiped = mgr.signout(Some(&ephem.slot)).unwrap();
         assert!(wiped);
         assert!(!mgr.slot_root(&ephem.slot).exists());
+    }
+
+    #[test]
+    fn test_sessions_and_pin_survive_a_restart() {
+        let dir = tempdir().unwrap();
+        let start = || EnclaveManager::new(dir.path().to_path_buf()).unwrap();
+        let mut mgr = start();
+        mgr.signin("ada@example.org", Some("Ada"), true).unwrap();
+        fs::remove_file(mgr.active_files_dir().unwrap().join("Welcome.org")).unwrap();
+
+        let mut mgr = start();
+        assert_eq!(mgr.active_session().unwrap().account, "ada@example.org");
+        assert!(!mgr.active_files_dir().unwrap().join("Welcome.org").exists(), "a deleted file came back");
+        assert!(mgr.set_pin("", "12").is_err());
+        assert!(mgr.set_pin("", "2468").unwrap());
+        assert!(mgr.set_pin("0000", "1357").is_err());
+
+        let mut mgr = start();
+        assert_eq!(mgr.list_dir("").unwrap_err(), "SESSION_LOCKED");
+        assert!(mgr.unlock("ada@example.org", "").is_err());
+        assert!(!mgr.unlock("", "2468").unwrap().locked);
+        assert!(!mgr.set_pin("2468", "").unwrap());
+    }
+
+    #[test]
+    fn test_signing_out_leaves_a_usable_workspace() {
+        let dir = tempdir().unwrap();
+        let mut mgr = EnclaveManager::new(dir.path().to_path_buf()).unwrap();
+        mgr.signout(None).unwrap();
+        assert_eq!(mgr.active_session().unwrap().account, LOCAL_ACCOUNT);
     }
 }

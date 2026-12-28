@@ -24,7 +24,7 @@ Selected corridor from Step 1 CCA:
 flowchart TB
     subgraph Monolith["Monolithic Portable Executable (per OS/Arch)"]
         Boot["Launcher Bootstrapper (Rust)\nSHA-256 self-verify & unpack cache"]
-        EmacsCore["GNU Emacs 30 Fork (C + pdmp)\nGUI (Win32/NS/PGTK) + TUI (24-bit/Kitty/Sixel)"]
+        EmacsCore["GNU Emacs 30 Fork (C + pdmp)\nGUI (Win32/NS/PGTK) + TUI (24-bit color)"]
         ShellElisp["Workspace Shell (lisp/emacs-os/*.el)\nWorkspaces, Dashboard, Palette, Apps, Theme"]
         Daemon["emacs-os-daemon (Static Rust)\nLoopback JSON-RPC 2.0 + 256-bit token"]
     end
@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph External["External Services & Portable Tools"]
         Cloud["Pluggable Providers (OIDC/OAuth2, IMAP/CalDAV/Graph/WebDAV)"]
-        Weather["Bright Sky / Photon / GeoJS"]
+        Weather["Open-Meteo (weather and places)"]
         Tools["SHA-256 Verified Portable Tool Catalog"]
         Releases["GitHub Releases (SHA256SUMS Self-Update)"]
     end
@@ -70,7 +70,7 @@ flowchart TB
 Transport: HTTP/1.1 `POST /rpc` on `127.0.0.1:<ephemeral_port>` (strict `Host` header loopback validation; rejects any request without exact `X-EmacsOS-Token: <64-hex>`). Startup prints a single JSON handshake line on `stdout`:
 
 ```json
-{"port": 54321, "token": "<64-hex>", "version": "0.1.0", "pid": 12345}
+{"port": 54321, "token": "<64-hex>", "version": "0.6.0", "pid": 12345}
 ```
 
 Watchdog: Daemon monitors parent PID (`--parent-pid <pid>`) and exits cleanly within 2 seconds if the parent Emacs process terminates.
@@ -79,19 +79,27 @@ Core RPC Methods:
 
 | Namespace | Methods | Error Contract |
 |---|---|---|
-| `system.*` | `system.health`, `system.metrics`, `system.policy.get`, `system.diagnostics.list`, `system.update.check` | `-32602` invalid params, `-32001` unauthorized, `-32010` policy blocked |
-| `session.*` | `session.status`, `session.signin`, `session.lock`, `session.unlock`, `session.switch`, `session.signout` | Locked sessions refuse `fs.*`, `search.*`, `archive.*`, `recovery.*` with `-32002` |
-| `fs.*` | `fs.list`, `fs.quicklook`, `fs.copy`, `fs.move`, `fs.rename`, `fs.bulk_rename`, `fs.mkdir`, `fs.delete_to_bin`, `fs.bin.list`, `fs.bin.restore`, `fs.bin.empty`, `fs.undo` | Rejects `..`, path traversal, symlink escapes, Windows reserved device names (`CON`, `NUL`, etc.), read-only mounts (`-32020`) |
+| `system.*` | `system.health`, `system.metrics`, `system.policy.get`, `system.diagnostics.list`, `system.diagnostics.clear`, `system.update.check`, `system.update.stage` | `-32602` invalid params, `-32001` unauthorized, `-32010` policy blocked |
+| `session.*` | `session.status`, `session.signin`, `session.lock`, `session.unlock`, `session.set_pin`, `session.switch`, `session.signout` | Locked sessions refuse `fs.*`, `search.*`, `archive.*`, `recovery.*` with `-32002` |
+| `fs.*` | `fs.list`, `fs.find`, `fs.quicklook`, `fs.copy`, `fs.move`, `fs.rename`, `fs.bulk_rename`, `fs.mkdir`, `fs.delete_to_bin`, `fs.bin.list`, `fs.bin.restore`, `fs.bin.empty`, `fs.undo` | Rejects `..`, path traversal, symlink escapes, Windows reserved device names (`CON`, `NUL`, etc.), read-only mounts (`-32020`) |
 | `archive.*` | `archive.list`, `archive.zip`, `archive.unzip` | Enforces max entry count (5000), max uncompressed size (256 MB), and zip-slip rejection |
-| `search.*` | `search.index_rebuild`, `search.query` | Pure SQLite FTS5 BM25 lexical search with `ext:` / `after:` / `before:` filters |
+| `search.*` | `search.index_rebuild`, `search.query` | Pure SQLite FTS5 BM25 lexical search with `ext:` / `after:` / `before:` filters; each query first reads the files that changed |
 | `recovery.*` | `recovery.save_draft`, `recovery.list_drafts`, `recovery.discard_draft` | Per-user sealed drafts; auto-deleted on explicit save or sign-out |
-| `widgets.*` | `widgets.get`, `widgets.save`, `widgets.weather` | Weather honors `policy.weather != "block"`, rounds lat/lon to 0.01 deg |
-| `tasks.*` | `tasks.list`, `tasks.create`, `tasks.move`, `tasks.update`, `tasks.delete` | Kanban buckets + checklists persisted in enclave (syncable to CalDAV/Graph) |
-| `notes.*` | `notes.list`, `notes.read`, `notes.write` | Atomic temp-file + rename writes |
+| `widgets.*` | `widgets.get`, `widgets.save`, `widgets.places`, `widgets.weather` | Weather honors `policy.weather != "block"`, rounds lat/lon to 0.01 deg |
+| `tasks.*` | `tasks.list`, `tasks.create`, `tasks.move`, `tasks.update`, `tasks.delete` | Kanban buckets + checklists persisted in enclave. Notes are ordinary files |
+| `calendar.*` | `calendar.list`, `calendar.create`, `calendar.delete`, `calendar.import_ics` | Times are ISO 8601; a date alone is a whole day |
+| `mail.*` | `mail.list`, `mail.search`, `mail.draft.save`, `mail.move`, `mail.delete`, `mail.set_flags`, `mail.save_attachment`, `mail.sync_imap`, `mail.send_smtp`, `mail.accounts.list`, `mail.accounts.save` | Sending needs `confirmed: true` |
+| `auth.*`, `cloud.*` | `auth.status`, `auth.providers.*`, `auth.oauth.*`, `auth.webview.*`, `cloud.sync_all`, `cloud.drive.*`, `cloud.mail.send` | Tokens are kept encrypted; run in the background, so a slow server never blocks the shell |
+| `tags.*`, `metadata.*` | `tags.add`, `tags.get`, `tags.list`, `tags.query`, `tags.remove`, `metadata.inspect`, `metadata.set`, `metadata.strip`, `metadata.undo` | Tags follow files that are moved or renamed |
+| `pdf.*` | `pdf.inspect`, `pdf.page`, `pdf.search`, `pdf.edit`, `pdf.merge` | `pdf.page` draws a PNG of `width_px`; `render_kind` is `text` if it could not |
+| `pictures.*`, `music.*`, `office.*` | `pictures.inspect`, `pictures.edit`, `music.*`, `office.doc.*`, `office.excel.*` | `tui_pixels` are rows of `rrggbb` pixels for half blocks |
+| `webview.*` | `webview.open`, `webview.list`, `webview.close`, `webview.clear_session` | A window with a profile of its own |
 | `calc.*` | `calc.eval` | Safe math expression + engineering unit converter (length, area, volume, pressure, temperature, current density, roughness) |
 | `clipboard.*` | `clipboard.list`, `clipboard.push`, `clipboard.pin`, `clipboard.delete`, `clipboard.clear` | Bounded to 25 entries, in-memory only, wiped on sign-out |
-| `apps.*` | `apps.catalog`, `apps.installed`, `apps.install`, `apps.launch`, `apps.stop`, `apps.running`, `apps.uninstall` | HTTPS + SHA-256 mandatory; child process bound to Job Object / process group |
-| `assistant.*` | `assistant.query`, `assistant.confirm` | Deterministic offline intent parser + optional OpenAI-compatible endpoint; write intents require explicit `confirm_id` |
+| `apps.*` | `apps.catalog`, `apps.install`, `apps.launch`, `apps.stop`, `apps.running`, `apps.webapps.*` | HTTPS + SHA-256 mandatory; child process bound to Job Object / process group |
+| `assistant.*` | `assistant.query`, `assistant.confirm` | Deterministic offline intent parser; write intents require explicit `confirm_id` |
+
+Tests: `emacs-os/tests/test_ui_contract.py` compares every call in the shell with the service, and `emacs-os/tests/emacs-os-tests.el` opens every view at 80 columns, presses buttons and compares the shortcuts with the list of `F1`.
 
 ---
 
