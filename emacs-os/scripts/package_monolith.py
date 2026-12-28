@@ -15,6 +15,22 @@ import tarfile
 import tempfile
 
 
+def matching_pdmp(emacs: pathlib.Path, prefix: pathlib.Path) -> pathlib.Path:
+    """Return the dump under PREFIX that belongs to EMACS.
+
+    A build directory keeps the dumps of earlier builds, and Emacs starts only with its own: a dump
+    begins with a magic of 16 bytes and the fingerprint, 32 bytes that the program contains too.
+    """
+    program = emacs.read_bytes()
+    dumps = [p for p in prefix.rglob("*.pdmp") if p.is_file()]
+    for dump in sorted(dumps, key=lambda p: ("bootstrap" in p.name, p.name != "emacs.pdmp", p.name)):
+        with dump.open("rb") as f:
+            head = f.read(48)
+        if head.startswith(b"DUMPEDGNUEMACS") and head[16:48] in program:
+            return dump
+    raise FileNotFoundError(f"None of the {len(dumps)} dumps under {prefix} belongs to {emacs.name}; refusing to package it")
+
+
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -177,22 +193,9 @@ def stage_runtime(
                 subprocess.call([str(strip_bin), "--strip-debug", str(program)])
 
     # Copy pre-dumped *.pdmp (make install names it emacs-<fingerprint>.pdmp under libexec/)
-    pdmp_candidates = [
-        p for p in prefix.rglob("*.pdmp")
-        if p.is_file() and "bootstrap" not in p.name.lower()
-    ]
-    if not pdmp_candidates:
-        pdmp_candidates = [p for p in prefix.rglob("*.pdmp") if p.is_file()]
-    if not pdmp_candidates:
-        raise FileNotFoundError(
-            f"No pre-dumped *.pdmp file found under {prefix}; refusing to package undumped Emacs"
-        )
-    pdmp_candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
-    shutil.copy2(pdmp_candidates[0], bin_dir / "emacs.pdmp")
-    print(
-        f"Bundled pdmp: {pdmp_candidates[0].name} -> bin/emacs.pdmp "
-        f"({pdmp_candidates[0].stat().st_size / (1024 * 1024):.2f} MiB)"
-    )
+    pdmp = matching_pdmp(emacs_dst, prefix)
+    shutil.copy2(pdmp, bin_dir / "emacs.pdmp")
+    print(f"Bundled pdmp: {pdmp.name} -> bin/emacs.pdmp ({pdmp.stat().st_size / (1024 * 1024):.2f} MiB)")
 
     # Copy emacs-os-daemon
     shutil.copy2(daemon_bin, bin_dir / f"emacs-os-daemon{ext}")
