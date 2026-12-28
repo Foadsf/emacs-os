@@ -83,6 +83,144 @@ ctrl_c_handler (unsigned long type)
 }
 
 
+/* Virtual-terminal output.
+
+   The console API path above writes the bytes the terminal coding
+   system produces and advances the cursor by the number of bytes, so it
+   can only work with single-byte codepages; and console attributes are
+   limited to 16 colors.  Consoles that understand VT sequences (Windows
+   10 version 1703 and later) do not have either limit: text is written
+   as UTF-16, one glyph is one cell, and colors are 24-bit.  Lisp turns
+   this on, see `w32-console-enable-vt' and term/w32console.el.  */
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+# define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+# define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+
+/* True while the console is driven by VT sequences.  */
+static bool w32con_vt;
+static DWORD prev_output_mode;
+
+static void
+w32con_vt_puts (const char *s)
+{
+  DWORD r;
+  WriteConsoleA (cur_screen, s, strlen (s), &r, NULL);
+}
+
+/* Append to BUF the SGR parameters that select COLOR.  BASE is 38 for
+   the foreground and 48 for the background.  */
+static char *
+w32con_vt_color (char *buf, int base, unsigned long color)
+{
+  if (face_tty_specified_color (color))
+    buf += sprintf (buf, ";%d;2;%d;%d;%d", base, (int) (color >> 16) & 0xff,
+		    (int) (color >> 8) & 0xff, (int) color & 0xff);
+  return buf;
+}
+
+/* Select the appearance of face FACE_ID of frame F.  */
+static void
+w32con_vt_face (struct frame *f, int face_id)
+{
+  char buf[128], *p = buf;
+  struct face *face = FACE_FROM_ID_OR_NULL (f, face_id);
+
+  p += sprintf (p, "\x1b[0");
+  if (face)
+    {
+      unsigned long fg = face->foreground, bg = face->background;
+
+      if (fg == FACE_TTY_DEFAULT_BG_COLOR || bg == FACE_TTY_DEFAULT_FG_COLOR)
+	{
+	  /* The default colors, swapped.  Under reverse video the
+	     terminal swaps whatever is selected, so swap it back.  */
+	  unsigned long tem = fg;
+	  fg = bg;
+	  bg = tem;
+	  p += sprintf (p, ";7");
+	}
+      if (face->tty_bold_p)
+	p += sprintf (p, ";1");
+      if (face->tty_italic_p)
+	p += sprintf (p, ";3");
+      if (face->underline)
+	p += sprintf (p, ";4");
+      if (face->tty_strike_through_p)
+	p += sprintf (p, ";9");
+      p = w32con_vt_color (p, 38, fg);
+      p = w32con_vt_color (p, 48, bg);
+    }
+  strcpy (p, "m");
+  w32con_vt_puts (buf);
+}
+
+/* Write N glyphs at STRING, which share a face, at the cursor.  */
+static void
+w32con_vt_write_run (struct frame *f, struct glyph *string, int n,
+		     int face_id, struct coding_system *coding)
+{
+  const char *bytes = (const char *) encode_terminal_code (string, n, coding);
+  int nbytes = coding->produced;
+
+  if (nbytes <= 0)
+    return;
+
+  /* UTF-16 never needs more code units than UTF-8 needs bytes.  */
+  USE_SAFE_ALLOCA;
+  wchar_t *wide = SAFE_ALLOCA (nbytes * sizeof *wide);
+  int nwide = MultiByteToWideChar (CP_UTF8, 0, bytes, nbytes, wide, nbytes);
+  DWORD r;
+
+  w32con_vt_face (f, face_id);
+  WriteConsoleW (cur_screen, wide, nwide, &r, NULL);
+  SAFE_FREE ();
+}
+
+/* Blank LINES rows starting at ROW in the colors of the default face.  */
+static void
+w32con_vt_clear_rows (struct frame *f, int row, int lines)
+{
+  COORD c;
+
+  w32con_vt_face (f, DEFAULT_FACE_ID);
+  for (c.X = 0, c.Y = row; c.Y < row + lines; c.Y++)
+    {
+      SetConsoleCursorPosition (cur_screen, c);
+      w32con_vt_puts ("\x1b[2K");
+    }
+}
+
+/* Take over the console: remember its mode, switch to the alternate
+   screen so that the user's shell is intact when Emacs is left.  */
+static bool
+w32con_vt_enter (void)
+{
+  DWORD mode;
+
+  if (!GetConsoleMode (cur_screen, &mode))
+    return false;
+  prev_output_mode = mode;
+  /* No ENABLE_WRAP_AT_EOL_OUTPUT: writing the last cell of the last row
+     must not scroll the screen.  */
+  if (!SetConsoleMode (cur_screen, (ENABLE_PROCESSED_OUTPUT
+				    | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+				    | DISABLE_NEWLINE_AUTO_RETURN)))
+    return false;
+  w32con_vt_puts ("\x1b[?1049h");
+  return true;
+}
+
+static void
+w32con_vt_leave (void)
+{
+  w32con_vt_puts ("\x1b[0m\x1b[?1049l");
+  SetConsoleMode (cur_screen, prev_output_mode);
+}
+
 /* Move the cursor to (ROW, COL) on FRAME.  */
 static void
 w32con_move_cursor (struct frame *f, int row, int col)
@@ -127,6 +265,13 @@ w32con_clear_frame (struct frame *f)
   int        n;
   DWORD      r;
   CONSOLE_SCREEN_BUFFER_INFO info;
+
+  if (w32con_vt)
+    {
+      w32con_vt_clear_rows (f, 0, FRAME_TOTAL_LINES (f));
+      w32con_move_cursor (f, 0, 0);
+      return;
+    }
 
   GetConsoleScreenBufferInfo (GetStdHandle (STD_OUTPUT_HANDLE), &info);
 
@@ -182,6 +327,26 @@ w32con_ins_del_lines (struct frame *f, int vpos, int n)
   SMALL_RECT clip;
   COORD	     dest;
   CHAR_INFO  fill;
+
+  if (w32con_vt)
+    {
+      /* Insert or delete lines inside a scrolling region that ends at
+	 the last line of the frame.  */
+      char buf[64];
+
+      if (n != 0)
+	{
+	  w32con_vt_face (f, DEFAULT_FACE_ID);
+	  sprintf (buf, "\x1b[%d;%dr", vpos + 1, FRAME_TOTAL_LINES (f));
+	  w32con_vt_puts (buf);
+	  w32con_move_cursor (f, vpos, 0);
+	  sprintf (buf, n > 0 ? "\x1b[%dL" : "\x1b[%dM", n > 0 ? n : -n);
+	  w32con_vt_puts (buf);
+	  w32con_vt_puts ("\x1b[r");
+	}
+      w32con_move_cursor (f, vpos, 0);
+      return;
+    }
 
   if (n < 0)
     {
@@ -255,6 +420,18 @@ scroll_line (struct frame *f, int dist, int direction)
   SMALL_RECT scroll, clip;
   COORD	     dest;
   CHAR_INFO  fill;
+
+  if (w32con_vt)
+    {
+      char buf[32];
+
+      w32con_vt_face (f, DEFAULT_FACE_ID);
+      SetConsoleCursorPosition (cur_screen, cursor_coords);
+      sprintf (buf, direction == LEFT ? "\x1b[%dP" : "\x1b[%d@", dist);
+      w32con_vt_puts (buf);
+      SetConsoleCursorPosition (cur_screen, cursor_coords);
+      return;
+    }
 
   clip.Top = scroll.Top = clip.Bottom = scroll.Bottom = cursor_coords.Y;
   clip.Left = 0;
@@ -333,12 +510,23 @@ w32con_write_glyphs (struct frame *f, register struct glyph *string,
 	if (string[n].face_id != face_id)
 	  break;
 
-      /* Turn appearance modes of the face of the run on.  */
-      char_attr = w32_face_attributes (f, face_id);
-
       if (n == len)
 	/* This is the last run.  */
 	coding->mode |= CODING_MODE_LAST_BLOCK;
+
+      if (w32con_vt)
+	{
+	  SetConsoleCursorPosition (cur_screen, cursor_coords);
+	  w32con_vt_write_run (f, string, n, face_id, coding);
+	  /* Glyphs, not bytes: a wide character has a padding glyph.  */
+	  w32con_move_cursor (f, cursor_coords.Y, cursor_coords.X + n);
+	  len -= n;
+	  string += n;
+	  continue;
+	}
+
+      /* Turn appearance modes of the face of the run on.  */
+      char_attr = w32_face_attributes (f, face_id);
       conversion_buffer = (LPCSTR) encode_terminal_code (string, n, coding);
       if (coding->produced > 0)
 	{
@@ -390,6 +578,16 @@ w32con_write_glyphs_with_face (struct frame *f, register int x, register int y,
   /* We are going to write the entire block of glyphs in one go, as
      they all have the same face.  So this _is_ the last block.  */
   coding->mode |= CODING_MODE_LAST_BLOCK;
+
+  if (w32con_vt)
+    {
+      COORD start = { x, y };
+
+      SetConsoleCursorPosition (cur_screen, start);
+      w32con_vt_write_run (f, string, len, face_id, coding);
+      SetConsoleCursorPosition (cur_screen, cursor_coords);
+      return;
+    }
 
   conversion_buffer = (LPCSTR) encode_terminal_code (string, len, coding);
   if (coding->produced > 0)
@@ -468,6 +666,14 @@ w32con_reset_terminal_modes (struct terminal *t)
   int n;
   DWORD r;
 
+  if (w32con_vt)
+    {
+      w32con_vt_leave ();
+      SetConsoleCursorInfo (prev_screen, &prev_console_cursor);
+      SetConsoleMode (keyboard_handle, prev_console_mode);
+      return;
+    }
+
   /* Clear the complete screen buffer.  This is required because Emacs
      sets the cursor position to the top of the buffer, but there might
      be other output below the bottom of the Emacs frame if the screen buffer
@@ -495,6 +701,10 @@ static void
 w32con_set_terminal_modes (struct terminal *t)
 {
   CONSOLE_CURSOR_INFO cci;
+
+  /* Coming back from a suspended session.  */
+  if (w32con_vt)
+    w32con_vt = w32con_vt_enter ();
 
   /* make cursor big and visible (100 on Windows 95 makes it disappear)  */
   cci.dwSize = 99;
@@ -801,9 +1011,9 @@ initialize_w32_display (struct terminal *term, int *width, int *height)
 	   || info.dwSize.X < 40 || info.dwSize.X > 200))
       || (!w32_use_full_screen_buffer
 	  && (info.srWindow.Bottom - info.srWindow.Top < 20
-	      || info.srWindow.Bottom - info.srWindow.Top > 100
+	      || info.srWindow.Bottom - info.srWindow.Top > 1000
 	      || info.srWindow.Right - info.srWindow.Left < 40
-	      || info.srWindow.Right - info.srWindow.Left > 100)))
+	      || info.srWindow.Right - info.srWindow.Left > 1000)))
     {
       *height = 25;
       *width = 80;
@@ -871,6 +1081,28 @@ to colors.  */)
 		Fcons (make_fixnum ((char_attr_normal >> 4) & 0x000f), Qnil));
 }
 
+DEFUN ("w32-console-enable-vt", Fw32_console_enable_vt,
+       Sw32_console_enable_vt, 0, 0, 0,
+       doc: /* Drive the text-mode console with virtual-terminal sequences.
+
+Return non-nil if the console supports them.  Emacs then displays all of
+Unicode and 24-bit colors on this console; the caller must set the
+terminal coding system to `utf-8'.  Return nil, and change nothing, on
+consoles older than Windows 10 version 1703.  */)
+  (void)
+{
+  struct frame *f = SELECTED_FRAME ();
+
+  if (!FRAME_TERMCAP_P (f))
+    return Qnil;
+  if (!w32con_vt)
+    w32con_vt = w32con_vt_enter ();
+  if (!w32con_vt)
+    return Qnil;
+  FRAME_TTY (f)->TN_max_colors = 16777216;
+  return Qt;
+}
+
 DEFUN ("set-cursor-size", Fset_cursor_size, Sset_cursor_size, 1, 1, 0,
        doc: /* Set cursor size.  */)
   (Lisp_Object size)
@@ -898,4 +1130,5 @@ scroll-back buffer.  */);
   defsubr (&Sset_screen_color);
   defsubr (&Sget_screen_color);
   defsubr (&Sset_cursor_size);
+  defsubr (&Sw32_console_enable_vt);
 }

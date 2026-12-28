@@ -47,6 +47,7 @@
 
 (declare-function x-setup-function-keys "term/common-win" (frame))
 (declare-function get-screen-color "w32console.c" ())
+(declare-function w32-console-enable-vt "w32console.c" ())
 (declare-function w32-get-console-codepage "w32proc.c" ())
 (declare-function w32-get-console-output-codepage "w32proc.c" ())
 
@@ -69,6 +70,11 @@
           ;; Since we changed the terminal encoding, we need to repeat
           ;; the test for Unicode quotes being displayable.
           (startup--setup-quote-display)))
+  ;; Consoles that understand VT sequences show all of Unicode, whatever
+  ;; the OEM codepage is, in 24-bit color.
+  (when (w32-console-enable-vt)
+    (set-terminal-coding-system 'utf-8-unix)
+    (startup--setup-quote-display))
   (let* ((colors w32-tty-standard-colors)
          (color (car colors)))
     (tty-color-clear)
