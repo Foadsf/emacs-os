@@ -7,6 +7,7 @@ import hashlib
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -106,6 +107,40 @@ def collect_windows_dlls(emacs_bin: pathlib.Path, out_bin_dir: pathlib.Path, ucr
     return copied
 
 
+HELPERS = ("cmdproxy", "hexl", "movemail", "rcs2log")
+TOOLS = ("emacsclient", "emacsclientw", "etags", "ctags", "ebrowse")
+
+
+def stage_helpers(prefix: pathlib.Path, stage: pathlib.Path, ext: str) -> pathlib.Path:
+    """Stage the programs Emacs runs (libexec) and the ones users run (bin).
+
+    Emacs looks for its helpers in libexec/emacs/VERSION/CONFIGURATION, below
+    the directory that holds bin.  On Windows cmdproxy is the shell of every
+    M-x shell, compile and terminal, so a bundle without it is broken.
+    """
+    installed = [d for d in sorted(prefix.glob("libexec/emacs/*/*")) if d.is_dir()]
+    if installed:
+        rel, sources = installed[-1].relative_to(prefix), [installed[-1], prefix / "bin"]
+    else:
+        # A build tree; epaths.h has the directory name Emacs was built with.
+        epaths = (prefix / "src" / "epaths.h").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'#define PATH_EXEC ".*?(libexec/emacs/[^"]+)"', epaths)
+        if not m:
+            raise RuntimeError(f"PATH_EXEC not found in {prefix / 'src' / 'epaths.h'}")
+        rel, sources = pathlib.Path(m[1]), [prefix / "lib-src", prefix / "nt"]
+    dest = stage / rel
+    dest.mkdir(parents=True, exist_ok=True)
+    for names, target in ((HELPERS, dest), (TOOLS, stage / "bin")):
+        for name in names:
+            src = next((d / (name + e) for d in sources for e in (ext, "") if (d / (name + e)).is_file()), None)
+            if src:
+                shutil.copy2(src, target / src.name)
+    if platform.system() == "Windows" and not (dest / "cmdproxy.exe").is_file():
+        raise FileNotFoundError(f"cmdproxy.exe not found under {prefix}; shells would not start")
+    print(f"Bundled helpers in {rel.as_posix()}: {', '.join(sorted(f.name for f in dest.iterdir()))}")
+    return dest
+
+
 def stage_runtime(
     prefix: pathlib.Path,
     daemon_bin: pathlib.Path,
@@ -125,6 +160,7 @@ def stage_runtime(
         raise FileNotFoundError(f"Compiled emacs binary not found under {prefix}")
     emacs_dst = bin_dir / f"emacs{ext}"
     shutil.copy2(emacs_src, emacs_dst)
+    helpers = stage_helpers(prefix, stage, ext)
     strip_bin: pathlib.Path | str | None = None
     if platform.system() == "Windows":
         if ucrt_bin:
@@ -135,7 +171,10 @@ def stage_runtime(
     else:
         strip_bin = shutil.which("strip")
     if strip_bin:
-        subprocess.call([str(strip_bin), "--strip-debug", str(emacs_dst)])
+        programs = [emacs_dst, *(f for d in (bin_dir, helpers) for f in sorted(d.iterdir()) if f.is_file() and f != emacs_dst)]
+        for program in programs:
+            if program.read_bytes()[:2] != b"#!":  # rcs2log is a script
+                subprocess.call([str(strip_bin), "--strip-debug", str(program)])
 
     # Copy pre-dumped *.pdmp (make install names it emacs-<fingerprint>.pdmp under libexec/)
     pdmp_candidates = [

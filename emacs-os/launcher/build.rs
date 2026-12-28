@@ -5,6 +5,12 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=EMACS_OS_BUNDLE_TAR_GZ");
+    println!("cargo:rerun-if-changed=app.rc");
+    println!("cargo:rerun-if-changed=app.manifest");
+    // Icon and manifest; does nothing unless the target is Windows.
+    embed_resource::compile_for("app.rc", ["emacs-os-launcher"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("embedded_bundle.rs");
 

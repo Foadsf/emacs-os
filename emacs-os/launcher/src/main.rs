@@ -2,10 +2,16 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tar::Archive;
+
+#[cfg(windows)]
+mod windows;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_bundle.rs"));
 
@@ -46,12 +52,34 @@ fn main() {
         i += 1;
     }
 
-    let root = match resolve_runtime_root() {
+    let is_nw = |a: &String| a == "-nw" || a == "--no-window-system";
+    // Raw Emacs invocations keep the caller's console and get no shell.
+    let is_meta_or_raw = passthrough.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--batch" | "-batch" | "--version" | "-version" | "--help" | "-h" | "-Q" | "--quick" | "-q" | "--no-emacs-os"
+        )
+    });
+    // Auto-detect TUI when requested or when running on a headless Unix terminal without display.
+    let use_tui = !force_gui && (force_tui || passthrough.iter().any(is_nw) || should_default_to_tui());
+    let mode = if selftest || is_meta_or_raw {
+        Mode::Tool
+    } else if use_tui {
+        Mode::Tui
+    } else {
+        Mode::Gui
+    };
+
+    #[cfg(windows)]
+    match mode {
+        Mode::Gui => windows::detach_own_console(),
+        Mode::Tui => windows::prepare_console(),
+        Mode::Tool => {}
+    }
+
+    let root = match resolve_runtime_root(mode) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("Emacs OS bootstrap error: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => fail(&format!("Emacs OS could not start: {}", e)),
     };
 
     let emacs_bin = find_emacs_binary(&root);
@@ -69,16 +97,7 @@ fn main() {
     let mut cmd = Command::new(&emacs_bin);
     apply_portable_env(&mut cmd, &root, &daemon_bin, &data_dir);
 
-    // Auto-detect TUI when requested or when running on a headless Unix terminal without display.
-    let use_tui = if force_gui {
-        false
-    } else if force_tui {
-        true
-    } else {
-        should_default_to_tui()
-    };
-
-    if use_tui && !passthrough.iter().any(|a| a == "-nw" || a == "--no-window-system") {
+    if use_tui && !passthrough.iter().any(is_nw) {
         cmd.arg("-nw");
     }
 
@@ -92,12 +111,6 @@ fn main() {
 
     // Auto-boot the Emacs OS shell reliably on normal interactive launches so host
     // ~/.emacs.d configs never hijack or break the portable desktop experience.
-    let is_meta_or_raw = passthrough.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--batch" | "-batch" | "--version" | "-version" | "--help" | "-h" | "-Q" | "--quick" | "-q" | "--no-emacs-os"
-        )
-    });
     let filtered: Vec<String> = passthrough
         .into_iter()
         .filter(|a| a != "--no-emacs-os")
@@ -107,40 +120,67 @@ fn main() {
     }
 
     cmd.args(&filtered);
+    run_emacs(cmd, mode, &emacs_bin)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Gui,
+    Tui,
+    /// Self-test or a raw Emacs invocation such as `--batch`.
+    Tool,
+}
+
+/// Report a fatal error where the user can see it, and exit.
+fn fail(message: &str) -> ! {
+    eprintln!("{}", message);
+    #[cfg(windows)]
+    if !windows::has_console() {
+        windows::error_box(message);
+    }
+    std::process::exit(1);
+}
+
+/// Become Emacs: no parent is left between it and the terminal or session.
+#[cfg(unix)]
+fn run_emacs(mut cmd: Command, _mode: Mode, emacs_bin: &Path) -> ! {
+    use std::os::unix::process::CommandExt;
+    let e = cmd.exec();
+    fail(&format!("Failed to launch Emacs OS ({}): {}", emacs_bin.display(), e))
+}
+
+#[cfg(windows)]
+fn run_emacs(mut cmd: Command, mode: Mode, emacs_bin: &Path) -> ! {
+    use std::os::windows::process::CommandExt;
+    if mode == Mode::Gui {
+        cmd.creation_flags(windows::CREATE_NO_WINDOW);
+    }
     match cmd.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(0)),
-        Err(e) => {
-            eprintln!("Failed to launch Emacs OS ({}): {}", emacs_bin.display(), e);
-            std::process::exit(1);
-        }
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(e) => fail(&format!("Failed to launch Emacs OS ({}): {}", emacs_bin.display(), e)),
     }
 }
 
-fn resolve_runtime_root() -> Result<PathBuf, String> {
+const STAMP: &str = ".emacs-os-bundle.sha256";
+
+fn resolve_runtime_root(mode: Mode) -> Result<PathBuf, String> {
     if HAS_EMBEDDED_BUNDLE {
-        verify_embedded_digest()?;
-        let cache_root = select_cache_root().join(&BUNDLE_SHA256[..16]);
-        let stamp = cache_root.join(".emacs-os-bundle.sha256");
-        let already_ok = fs::read_to_string(&stamp)
-            .map(|s| s.trim() == BUNDLE_SHA256)
-            .unwrap_or(false);
-        if !already_ok {
-            let staging = cache_root.with_extension("staging");
-            if staging.exists() {
+        let cache = select_cache_root();
+        let cache_root = cache.join(&BUNDLE_SHA256[..16]);
+        if !is_unpacked(&cache_root) {
+            verify_embedded_digest()?;
+            // Name the staging directory after this process: a second launcher
+            // may be unpacking at the same time.
+            let staging = cache.join(format!("{}.staging-{}", &BUNDLE_SHA256[..16], std::process::id()));
+            let result = unpack_with_progress(&staging, mode).and_then(|()| commit(&staging, &cache_root));
+            if result.is_err() {
                 let _ = fs::remove_dir_all(&staging);
             }
-            fs::create_dir_all(&staging).map_err(|e| format!("create staging: {}", e))?;
-            let gz = GzDecoder::new(Cursor::new(BUNDLE_BYTES));
-            let mut archive = Archive::new(gz);
-            archive
-                .unpack(&staging)
-                .map_err(|e| format!("unpack embedded bundle: {}", e))?;
-            fs::write(&staging.join(".emacs-os-bundle.sha256"), BUNDLE_SHA256)
-                .map_err(|e| e.to_string())?;
-            if cache_root.exists() {
-                let _ = fs::remove_dir_all(&cache_root);
-            }
-            fs::rename(&staging, &cache_root).map_err(|e| format!("commit cache: {}", e))?;
+            result?;
+            remove_unused_runtimes(&cache, &cache_root);
+        }
+        if let Ok(f) = fs::File::options().append(true).open(cache_root.join(STAMP)) {
+            let _ = f.set_modified(SystemTime::now());
         }
         return Ok(cache_root);
     }
@@ -161,6 +201,156 @@ fn resolve_runtime_root() -> Result<PathBuf, String> {
         }
     }
     Err("No embedded bundle and no EMACS_OS_ROOT found".to_string())
+}
+
+fn is_unpacked(cache_root: &Path) -> bool {
+    fs::read_to_string(cache_root.join(STAMP))
+        .map(|s| s.trim() == BUNDLE_SHA256)
+        .unwrap_or(false)
+}
+
+fn unpack_with_progress(staging: &Path, mode: Mode) -> Result<(), String> {
+    let _ = fs::remove_dir_all(staging);
+    fs::create_dir_all(staging).map_err(|e| format!("create {}: {}", staging.display(), e))?;
+    #[cfg(windows)]
+    let _window = (mode == Mode::Gui).then(windows::show_progress);
+    if mode != Mode::Gui {
+        eprintln!("Getting Emacs OS {} ready (first start only)...", VERSION);
+    }
+    unpack_bundle(BUNDLE_BYTES, staging, &|done, total| {
+        #[cfg(windows)]
+        windows::set_progress(done, total);
+        #[cfg(not(windows))]
+        let _ = (done, total);
+    })?;
+    fs::write(staging.join(STAMP), BUNDLE_SHA256).map_err(|e| e.to_string())
+}
+
+/// Move a finished staging directory into place.
+fn commit(staging: &Path, cache_root: &Path) -> Result<(), String> {
+    for attempt in 0.. {
+        if is_unpacked(cache_root) {
+            // Another launcher was faster.
+            let _ = fs::remove_dir_all(staging);
+            return Ok(());
+        }
+        if cache_root.exists() {
+            let _ = fs::remove_dir_all(cache_root);
+        }
+        match fs::rename(staging, cache_root) {
+            Ok(()) => return Ok(()),
+            // Virus scanners keep new files open for a moment.
+            Err(_) if attempt < 40 => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => return Err(format!("install into {}: {}", cache_root.display(), e)),
+        }
+    }
+    unreachable!()
+}
+
+/// Counts the compressed bytes that have been read.
+struct CountingReader<'a, F: Fn(u64, u64)> {
+    data: &'a [u8],
+    total: u64,
+    report: &'a F,
+}
+
+impl<F: Fn(u64, u64)> Read for CountingReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.data.read(buf)?;
+        (self.report)(self.total - self.data.len() as u64, self.total);
+        Ok(n)
+    }
+}
+
+/// Unpack a tar.gz into DEST.  Decompression is sequential, but most of the
+/// time goes to creating thousands of files that a virus scanner looks at one
+/// by one, so several threads write them.
+fn unpack_bundle<F: Fn(u64, u64)>(bundle: &[u8], dest: &Path, report: &F) -> Result<(), String> {
+    type Job = (PathBuf, Vec<u8>, u32);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    let (tx, rx) = sync_channel::<Job>(threads * 8);
+    let rx = Arc::new(Mutex::new(rx));
+    let reader = CountingReader { data: bundle, total: bundle.len() as u64, report };
+    let mut archive = Archive::new(GzDecoder::new(reader));
+
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..threads)
+            .map(|_| {
+                let rx = Arc::clone(&rx);
+                scope.spawn(move || -> Result<(), String> {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((path, data, mode)) = job else { return Ok(()) };
+                        write_file(&path, &data, mode).map_err(|e| format!("write {}: {}", path.display(), e))?;
+                    }
+                })
+            })
+            .collect();
+        // The writers hold the only receivers now, so that sending fails, and
+        // unpacking stops, when all of them have given up.
+        drop(rx);
+
+        let mut read = || -> std::io::Result<()> {
+            let mut last_dir = PathBuf::new();
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let rel = entry.path()?.into_owned();
+                if !rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+                    return Err(std::io::Error::other(format!("unsafe path {}", rel.display())));
+                }
+                let path = dest.join(rel);
+                if entry.header().entry_type().is_file() {
+                    let dir = path.parent().unwrap_or(dest);
+                    if dir != last_dir {
+                        fs::create_dir_all(dir)?;
+                        last_dir = dir.to_path_buf();
+                    }
+                    let mode = entry.header().mode().unwrap_or(0o644);
+                    let mut data = Vec::with_capacity(entry.size() as usize);
+                    entry.read_to_end(&mut data)?;
+                    if tx.send((path, data, mode)).is_err() {
+                        break;
+                    }
+                } else {
+                    entry.unpack_in(dest)?;
+                }
+            }
+            Ok(())
+        };
+        let read_result = read().map_err(|e| format!("unpack: {}", e));
+        drop(tx);
+        for w in writers {
+            w.join().map_err(|_| "unpack: writer thread died".to_string())??;
+        }
+        read_result
+    })
+}
+
+fn write_file(path: &Path, data: &[u8], _mode: u32) -> std::io::Result<()> {
+    fs::write(path, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(_mode & 0o777))?;
+    }
+    Ok(())
+}
+
+/// Every version unpacks into a directory of its own.  Remove those that no
+/// launcher has used for a month.
+fn remove_unused_runtimes(cache: &Path, current: &Path) {
+    const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for dir in entries.flatten().map(|e| e.path()) {
+        let unused = fs::metadata(dir.join(STAMP))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > KEEP);
+        if unused && dir != current {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 fn verify_embedded_digest() -> Result<(), String> {
@@ -286,6 +476,14 @@ fn find_pdmp(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The bundled `libexec/emacs/VERSION/CONFIGURATION` directory.
+fn find_helper_dir(root: &Path) -> Option<PathBuf> {
+    let subdir = |dir: PathBuf| {
+        fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.is_dir())
+    };
+    subdir(subdir(root.join("libexec").join("emacs"))?)
+}
+
 fn apply_portable_env(cmd: &mut Command, root: &Path, daemon_bin: &Path, data_dir: &Path) {
     cmd.env("EMACS_OS_ROOT", root);
     cmd.env("EMACS_OS_DATA", data_dir);
@@ -315,6 +513,11 @@ fn apply_portable_env(cmd: &mut Command, root: &Path, daemon_bin: &Path, data_di
             }
             break;
         }
+    }
+
+    // Helper programs: cmdproxy (the shell on Windows), hexl, movemail...
+    if let Some(helpers) = find_helper_dir(root) {
+        cmd.env("EMACSPATH", helpers);
     }
 
     // Prepend bundled bin/lib directories so bundled DLLs/shared libs resolve portably.
@@ -391,5 +594,76 @@ mod tests {
         assert!(!VERSION.is_empty());
         let d = resolve_portable_data_dir();
         assert!(!d.as_os_str().is_empty());
+    }
+
+    fn bundle(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (name, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o755);
+            // `set_path` refuses "..", which is what one test needs.
+            h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_cksum();
+            tar.append(&h, *data).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = env::temp_dir().join(format!("emacs-os-launcher-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_unpack_writes_every_file_and_reports_progress() {
+        let dir = scratch("unpack");
+        let names: Vec<String> = (0..300).map(|i| format!("d{}/f{}", i % 7, i)).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+        let last = Mutex::new((0, 0));
+        unpack_bundle(&bundle(&files), &dir, &|d, t| *last.lock().unwrap() = (d, t)).unwrap();
+        for n in &names {
+            assert_eq!(fs::read_to_string(dir.join(n)).unwrap(), *n);
+        }
+        let (done, total) = *last.lock().unwrap();
+        assert!(total > 0 && done == total);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_unpack_refuses_to_leave_the_directory() {
+        let dir = scratch("escape");
+        assert!(unpack_bundle(&bundle(&[("../escaped", b"x")]), &dir.join("in"), &|_, _| ()).is_err());
+        assert!(!dir.join("escaped").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_unpack_reports_a_file_that_cannot_be_written() {
+        let dir = scratch("blocked");
+        fs::create_dir_all(dir.join("a")).unwrap(); // a directory where a file belongs
+        assert!(unpack_bundle(&bundle(&[("a", b"x")]), &dir, &|_, _| ()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_only_long_unused_runtimes_are_removed() {
+        let dir = scratch("cleanup");
+        let make = |name: &str, days: u64| {
+            let d = dir.join(name);
+            fs::create_dir_all(&d).unwrap();
+            let f = fs::File::create(d.join(STAMP)).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
+            d
+        };
+        let (old, recent, current) = (make("old", 60), make("recent", 2), make("current", 60));
+        let foreign = dir.join("not-ours");
+        fs::create_dir_all(&foreign).unwrap();
+        remove_unused_runtimes(&dir, &current);
+        assert!(!old.exists() && recent.exists() && current.exists() && foreign.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
