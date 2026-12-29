@@ -5,9 +5,32 @@ from __future__ import annotations
 import os
 import pathlib
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+
+
+def run(cmd: list[str], env: dict[str, str], timeout: int) -> subprocess.CompletedProcess[str]:
+    """Like subprocess.run, but a hanging program and all that it started end after TIMEOUT seconds.
+
+    The output goes to files: a pipe stays open as long as a program that CMD left behind.
+    """
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out, tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=os.name != "nt")
+        try:
+            rc = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            else:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            rc = -1
+            print(f"FAIL: no end after {timeout} s: {' '.join(cmd)[:200]}")
+        for f in (out, err):
+            f.seek(0)
+        return subprocess.CompletedProcess(cmd, rc, out.read(), err.read())
 
 
 def main() -> int:
@@ -27,12 +50,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="emacs-os-clean-") as td:
         env["EMACS_OS_DATA"] = td
-        r1 = subprocess.run([str(exe), "--print-version"], env=env, capture_output=True, text=True, timeout=30)
+        r1 = run([str(exe), "--print-version"], env, 30)
         print("PRINT-VERSION rc=", r1.returncode, "out=", r1.stdout.strip())
         if r1.returncode != 0 or not r1.stdout.strip():
             return 1
 
-        r2 = subprocess.run([str(exe), "--selftest"], env=env, capture_output=True, text=True, timeout=60)
+        r2 = run([str(exe), "--selftest"], env, 60)
         print("SELFTEST rc=", r2.returncode)
         print(r2.stdout.strip())
         if r2.stderr.strip():
@@ -55,7 +78,7 @@ def main() -> int:
             "(emacs-os-daemon-stop)) "
             f"(error (write-region (format \"PROBE_ERR: %S\\n\" err) nil \"{out_file.as_posix()}\")))"
         )
-        r3 = subprocess.run([str(exe), "-Q", "--batch", "--eval", eval_expr], env=env, capture_output=True, text=True, timeout=60)
+        r3 = run([str(exe), "-Q", "--batch", "--eval", eval_expr], env, 60)
         print("CLEAN_BATCH rc=", r3.returncode)
         if r3.stderr.strip():
             print("BATCH_STDERR:", r3.stderr.strip())
