@@ -52,12 +52,12 @@ jobs:
         run: |
           codesign --verify --verbose dist/*-macos-x86_64
           python3 emacs-os/tests/test_portable_monolith.py dist/*-macos-x86_64
-          python3 emacs-os/tests/mac_screens.py dist/*-macos-x86_64 screens/rosetta
+          python3 emacs-os/tests/screens.py dist/*-macos-x86_64 screens/rosetta
       - name: Every view, and the service
         run: |
           EMACS_OS_DATA=$(mktemp -d) dist/*-macos-${{ matrix.arch }} -Q --batch -l emacs-os/tests/emacs-os-tests.el -f ert-run-tests-batch-and-exit
       - name: Window and terminal
-        run: python3 emacs-os/tests/mac_screens.py dist/*-macos-${{ matrix.arch }} screens
+        run: python3 emacs-os/tests/screens.py dist/*-macos-${{ matrix.arch }} screens
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -257,6 +257,57 @@ def stage_runtime(
     elif platform.system() == "Darwin":
         n = collect_macos_dylibs(emacs_dst, stage / "lib")
         print(f"Bundled {n} non-system macOS dylibs")
+    elif platform.system() == "Linux":
+        collect_linux_runtime(emacs_dst, stage)
+    refuse_host_runtime(bin_dir / f"emacs-os-daemon{ext}")
+
+
+def refuse_host_runtime(program: pathlib.Path) -> None:
+    """Fail when our own PROGRAM needs a C runtime that a clean system may not have."""
+    data = program.read_bytes()
+    if data[:2] == b"MZ" and re.search(rb"vcruntime\d+\.dll", data, re.I):
+        raise RuntimeError(f"{program.name} needs vcruntime140.dll, which a clean Windows lacks; build with .cargo/config.toml")
+    if data[:4] == b"\x7fELF" and re.search(rb"/ld-(linux|musl)[-\w]*\.so\.\d", data[:4096]):
+        raise RuntimeError(f"{program.name} is linked dynamically; build it for a *-linux-musl target")
+
+
+def collect_linux_runtime(emacs_bin: pathlib.Path, stage: pathlib.Path) -> None:
+    """Bundle all shared libraries of Emacs, the C library and its loader included, and the data they need."""
+    lib = stage / "lib"
+    (lib / "gio").mkdir(parents=True)
+    out = subprocess.check_output(["ldd", str(emacs_bin)], text=True)
+    if "not found" in out:
+        raise RuntimeError(f"Emacs lacks libraries here:\n{out}")
+    sources = [pathlib.Path(m) for m in re.findall(r"(?:=> )?(/\S+) \(0x", out)]
+    for src in sources:
+        shutil.copy2(src, lib / src.name)  # under the name that programs ask for
+        (lib / src.name).chmod(0o755)
+    if not any(p.name.startswith("ld-linux") for p in lib.iterdir()):
+        raise RuntimeError("the loader of the C library is missing")
+
+    # GTK ends the program when the settings of its file dialog have no description.
+    schemas = stage / "share" / "glib-2.0" / "schemas"
+    schemas.mkdir(parents=True)
+    for src in pathlib.Path("/usr/share/glib-2.0/schemas").glob("org.gtk.Settings.*.xml"):
+        shutil.copy2(src, schemas / src.name)
+    compiler = shutil.which("glib-compile-schemas") or next(map(str, pathlib.Path("/usr/lib").glob("*/glib-2.0/glib-compile-schemas")))
+    subprocess.check_call([compiler, str(schemas)])
+    shutil.copytree("/lib/terminfo", stage / "share" / "terminfo")
+
+    # The licences of what we pass on.
+    licenses = stage / "share" / "licenses"
+    licenses.mkdir()
+    for src in sources:
+        for path in dict.fromkeys((src, src.resolve(), pathlib.Path(str(src).removeprefix("/usr")))):
+            r = subprocess.run(["dpkg", "-S", str(path)], capture_output=True, text=True)
+            if r.returncode == 0:
+                package = r.stdout.split(":")[0]
+                text = pathlib.Path("/usr/share/doc") / package / "copyright"
+                if text.is_file():
+                    shutil.copy2(text, licenses / f"{package}.txt")
+                break
+    size = sum(p.stat().st_size for p in lib.iterdir() if p.is_file())
+    print(f"Bundled {len(sources)} shared libraries ({size / 1e6:.0f} MB) and {len(list(licenses.iterdir()))} licences")
 
 
 def collect_macos_dylibs(emacs_bin: pathlib.Path, out_lib_dir: pathlib.Path) -> int:
@@ -302,6 +353,7 @@ def main() -> int:
     ap.add_argument("--cargo-manifest", default=pathlib.Path("emacs-os/Cargo.toml"), type=pathlib.Path)
     ap.add_argument("--ucrt-bin", default=None, type=pathlib.Path)
     ap.add_argument("--source-root", default=None, type=pathlib.Path)
+    ap.add_argument("--target", default="", help="Rust target of the launcher; on Linux *-linux-musl, to run on every distribution")
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="emacs-os-pkg-") as td:
@@ -329,12 +381,14 @@ def main() -> int:
             str(args.cargo_manifest),
             "--bin",
             "emacs-os-launcher",
+            *(["--target", args.target] if args.target else []),
         ]
         print("Building monolithic launcher:", " ".join(cmd))
         subprocess.check_call(cmd, env=env)
 
         ext = ".exe" if platform.system() == "Windows" else ""
-        built = args.cargo_manifest.parent / "target" / "release" / f"emacs-os-launcher{ext}"
+        built = args.cargo_manifest.parent / "target" / (args.target or "") / "release" / f"emacs-os-launcher{ext}"
+        refuse_host_runtime(built)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(built, args.output)
         if platform.system() != "Windows":

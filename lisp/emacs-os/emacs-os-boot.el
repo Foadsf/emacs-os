@@ -13,6 +13,12 @@
   (setq native-comp-jit-compilation nil
         native-comp-enable-subr-trampolines nil))
 
+;; The launcher sets these for the libraries in the Linux bundle, which have
+;; read them by now.  Programs that start from here belong to the host.
+(when (and (eq system-type 'gnu/linux) (equal (getenv "GDK_PIXBUF_MODULE_FILE") "/dev/null"))
+  (dolist (name '("GDK_PIXBUF_MODULE_FILE" "GTK_IM_MODULE_FILE" "GIO_MODULE_DIR" "GSETTINGS_SCHEMA_DIR"))
+    (setenv name nil)))
+
 (require 'cl-lib)
 (require 'emacs-os-state)
 (require 'emacs-os-theme)

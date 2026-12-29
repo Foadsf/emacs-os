@@ -94,7 +94,7 @@ fn main() {
         return;
     }
 
-    let mut cmd = Command::new(&emacs_bin);
+    let mut cmd = emacs_command(&root, &emacs_bin);
     apply_portable_env(&mut cmd, &root, &daemon_bin, &data_dir);
 
     if use_tui && !passthrough.iter().any(is_nw) {
@@ -485,6 +485,25 @@ fn find_helper_dir(root: &Path) -> Option<PathBuf> {
     subdir(subdir(root.join("libexec").join("emacs"))?)
 }
 
+/// The command that starts Emacs.  The Linux bundle has the C library and its
+/// loader too, so that Emacs runs on every distribution.  The path of the
+/// libraries is an argument, not LD_LIBRARY_PATH: programs that Emacs starts
+/// belong to the host and need the libraries of the host.
+fn emacs_command(root: &Path, emacs_bin: &Path) -> Command {
+    let lib = root.join("lib");
+    let loader = fs::read_dir(&lib).ok().and_then(|d| {
+        d.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ld-linux")))
+    });
+    match loader {
+        Some(loader) if emacs_bin.starts_with(root) => {
+            let mut cmd = Command::new(loader);
+            cmd.arg("--inhibit-cache").arg("--library-path").arg(&lib).arg("--argv0").arg(emacs_bin).arg(emacs_bin);
+            cmd
+        }
+        _ => Command::new(emacs_bin),
+    }
+}
+
 /// The value of EMACSLOADPATH for the bundled Lisp in LISP_DIR.
 fn load_path(lisp_dir: &Path) -> String {
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -540,11 +559,16 @@ fn apply_portable_env(cmd: &mut Command, root: &Path, daemon_bin: &Path, data_di
         cmd.env("PATH", format!("{}{}{}", bin_dir.display(), sep, cur));
     }
     #[cfg(target_os = "linux")]
-    {
-        let lib_dir = root.join("lib");
-        if lib_dir.exists() {
-            let cur = env::var("LD_LIBRARY_PATH").unwrap_or_default();
-            cmd.env("LD_LIBRARY_PATH", format!("{}:{}", lib_dir.display(), cur));
+    if root.join("lib").exists() {
+        // Plug-ins of the host are built for other libraries than the bundled ones.
+        // emacs-os-boot.el takes these variables back for the programs that Emacs starts.
+        cmd.env("GDK_PIXBUF_MODULE_FILE", "/dev/null");
+        cmd.env("GTK_IM_MODULE_FILE", "/dev/null");
+        cmd.env("GIO_MODULE_DIR", root.join("lib").join("gio"));
+        cmd.env("GSETTINGS_SCHEMA_DIR", root.join("share").join("glib-2.0").join("schemas"));
+        // Descriptions of terminals, for hosts that have none.
+        if env::var_os("TERMINFO_DIRS").is_none() {
+            cmd.env("TERMINFO_DIRS", format!("/etc/terminfo:/lib/terminfo:/usr/share/terminfo:{}", root.join("share").join("terminfo").display()));
         }
     }
 }
@@ -578,7 +602,7 @@ fn run_selftest(root: &Path, emacs_bin: &Path, daemon_bin: &Path, data_dir: &Pat
     println!("daemon: {}", String::from_utf8_lossy(&out.stdout).trim());
 
     // Load the shell, not only `--version`: that also works without any Lisp.
-    let mut cmd = Command::new(emacs_bin);
+    let mut cmd = emacs_command(root, emacs_bin);
     apply_portable_env(&mut cmd, root, daemon_bin, data_dir);
     let out = cmd
         .args(["-Q", "--batch", "-l", "emacs-os-boot", "--eval", "(princ (emacs-version))"])
@@ -669,6 +693,21 @@ mod tests {
         fs::write(dir.join("simple.elc"), b"").unwrap();
         assert!(load_path(&dir).ends_with(&dir.display().to_string()));
         assert!(load_path(&dir).starts_with(&dir.join("emacs-os").display().to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_emacs_starts_through_the_bundled_loader() {
+        let dir = scratch("loader");
+        let emacs = dir.join("bin").join("emacs");
+        assert_eq!(emacs_command(&dir, &emacs).get_program(), emacs.as_os_str());
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("lib").join("ld-linux-x86-64.so.2"), b"").unwrap();
+        let cmd = emacs_command(&dir, &emacs);
+        assert!(cmd.get_program().to_string_lossy().ends_with("ld-linux-x86-64.so.2"));
+        assert_eq!(cmd.get_args().last().unwrap(), emacs.as_os_str());
+        // An Emacs of the host uses the libraries of the host.
+        assert_eq!(emacs_command(&dir, Path::new("/usr/bin/emacs")).get_program(), "/usr/bin/emacs");
         fs::remove_dir_all(&dir).unwrap();
     }
 
