@@ -47,7 +47,7 @@ EMACS_DROP = ("Contents/Frameworks/gcc/", "Contents/Resources/src/", "Contents/R
               "Contents/Resources/man/", "Contents/Resources/include/")
 EMACS_NATIVE_LISP = "Contents/Frameworks/native-lisp/"
 EMACS_NEEDED = ("Contents/Info.plist", "Contents/MacOS/Emacs", "Contents/MacOS/libexec/Emacs.pdmp",
-                "Contents/Resources/lisp/simple.elc", "Contents/Resources/etc/charsets/8859-1.map")
+                "Contents/Resources/lisp/simple.elc", "Contents/Resources/etc/charsets/8859-2.map")
 MACH_O_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 
 
