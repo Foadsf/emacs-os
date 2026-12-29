@@ -71,6 +71,7 @@ jobs:
 
   build-windows:
     name: Monolith Windows (${{ matrix.arch }})
+    timeout-minutes: 90
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -121,7 +122,8 @@ jobs:
         run: |
           export LDFLAGS="${LDFLAGS:-} -lpthread"
           # Setting CFLAGS replaces the -O2 that Emacs uses otherwise.
-          export CFLAGS="-O2 -fstack-protector-strong -Wp,-D_FORTIFY_SOURCE=2 -Wno-incompatible-pointer-types"
+          # Not _FORTIFY_SOURCE: with it, Emacs for Windows hangs when it talks to the service.
+          export CFLAGS="-O2 -fstack-protector-strong -Wno-incompatible-pointer-types"
           ./autogen.sh autoconf
           ./configure --build=${{ matrix.triplet }} --host=${{ matrix.triplet }} \
             --prefix="$PWD/dist/prefix" \
