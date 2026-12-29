@@ -6986,6 +6986,11 @@ pgtk_display_x_warning (GdkDisplay *display)
 	      "GdkX11Display"))
     return;
 
+  /* Emacs OS has one Linux build for Wayland and X, so its users cannot
+     act on this.  */
+  if (egetenv ("EMACS_OS_ROOT"))
+    return;
+
   dialog_widget = gtk_dialog_new ();
   dialog = GTK_DIALOG (dialog_widget);
   window = GTK_WINDOW (dialog_widget);

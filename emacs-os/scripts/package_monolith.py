@@ -263,12 +263,14 @@ def stage_runtime(
 
 
 def refuse_host_runtime(program: pathlib.Path) -> None:
-    """Fail when our own PROGRAM needs a C runtime that a clean system may not have."""
+    """Fail when our own PROGRAM needs a C runtime that a clean system may not have, or lacks a random address."""
     data = program.read_bytes()
     if data[:2] == b"MZ" and re.search(rb"vcruntime\d+\.dll", data, re.I):
         raise RuntimeError(f"{program.name} needs vcruntime140.dll, which a clean Windows lacks; build with .cargo/config.toml")
     if data[:4] == b"\x7fELF" and re.search(rb"/ld-(linux|musl)[-\w]*\.so\.\d", data[:4096]):
         raise RuntimeError(f"{program.name} is linked dynamically; build it for a *-linux-musl target")
+    if data[:4] == b"\x7fELF" and data[16] != 3:  # ET_DYN
+        raise RuntimeError(f"{program.name} always loads at the same address; see emacs-os/scripts/static-pie-cc.sh")
 
 
 def collect_linux_runtime(emacs_bin: pathlib.Path, stage: pathlib.Path) -> None:
