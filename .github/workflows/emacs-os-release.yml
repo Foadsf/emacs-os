@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.0)"
+        description: "Release tag (e.g. v0.6.1)"
         required: true
-        default: "v0.6.0"
+        default: "v0.6.1"
 
 permissions:
   contents: write
@@ -169,7 +169,6 @@ jobs:
   publish-release:
     name: Publish Monolithic Release & SHA256SUMS
     needs: [build-linux, build-windows, build-macos-from-linux]
-    if: always() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos-from-linux.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -189,5 +188,5 @@ jobs:
           gh release create "$TAG" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "Emacs OS $TAG" \
-            --notes "Hardware- and vendor-agnostic monolithic portable binaries for Linux (x86_64/aarch64), Windows (x86_64/arm64), and macOS (arm64/x86_64/Universal 2 built on Linux via Zig + rcodesign), verified with SHA256SUMS." \
+            --notes "One portable file each for Linux (x86_64, aarch64), Windows (x86_64, arm64) and macOS (arm64, x86_64, universal). Each contains everything, GNU Emacs included, and needs no installation. Check your download against SHA256SUMS. The files are not signed by a registered publisher, so Windows and macOS ask before the first start; the README says what to do." \
             || gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber

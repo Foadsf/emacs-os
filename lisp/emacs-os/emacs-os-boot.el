@@ -5,6 +5,14 @@
 
 ;;; Code:
 
+;; The Emacs in the macOS bundle can compile Lisp to machine code, but the
+;; bundle has no compiler for it.  Say so before anything else is loaded.
+(defvar native-comp-jit-compilation)
+(defvar native-comp-enable-subr-trampolines)
+(when (featurep 'native-compile)
+  (setq native-comp-jit-compilation nil
+        native-comp-enable-subr-trampolines nil))
+
 (require 'cl-lib)
 (require 'emacs-os-state)
 (require 'emacs-os-theme)

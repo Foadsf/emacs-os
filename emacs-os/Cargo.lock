@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "emacs-os-daemon"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "calamine",
  "chrono",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "emacs-os-launcher"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "embed-resource",
  "flate2",

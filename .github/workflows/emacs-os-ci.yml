@@ -80,3 +80,8 @@ jobs:
         run: cargo install --locked cargo-zigbuild
       - name: Build, Audit & Sign macOS arm64 + x86_64 + Universal 2 on Linux
         run: python3 emacs-os/scripts/build_macos_from_linux.py --version ci --out-dir dist
+      - uses: actions/upload-artifact@v4  # for emacs-os-mac-check.yml
+        with:
+          name: emacs-os-macos-universal
+          path: dist/emacs-os-*-macos-*
+          retention-days: 7
