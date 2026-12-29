@@ -2,9 +2,9 @@
 
 **Emacs OS** is a hardware- and vendor-agnostic fork of GNU Emacs 30 designed as a self-contained digital workspace where you can live entirely inside one portable executable across both **GUI** and **TUI**.
 
-Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and `windows-arm64`, with `SHA256SUMS`. These files contain everything, Emacs included, and need no installation (no Python, no Node, no package manager).
+Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64` and `macos-universal`, with `SHA256SUMS`. These files contain everything, Emacs included, and need no installation (no Python, no Node, no package manager).
 
-**macOS does not work yet.** The `macos-arm64`, `macos-x86_64` and `macos-universal` files hold only the launcher, the service and the shell. They do not contain Emacs, and they cannot start the shell with an Emacs that is already installed either. They are cross-compiled and ad-hoc signed on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`.
+The macOS files need macOS 13 or later. They are put together on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`, and contain the unchanged GNU Emacs 30.2 from [emacs-builds](https://github.com/jimeh/emacs-builds/releases/tag/Emacs-30.2) ([source](https://github.com/emacs-mirror/emacs/tree/emacs-30.2)) with the shell and the service of Emacs OS. The macOS files of v0.6.0 and earlier do not work.
 
 ## Capabilities
 
@@ -30,10 +30,10 @@ Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-
 
 ## Quick Start
 
-Download the portable file for Linux or Windows from [Releases](https://github.com/Foadsf/emacs-os/releases) (the macOS files do not work yet):
+Download the portable file for your platform from [Releases](https://github.com/Foadsf/emacs-os/releases):
 
 ```bash
-# Linux
+# Linux; on macOS the same with macos-arm64 (Apple silicon), macos-x86_64 (Intel) or macos-universal
 chmod +x emacs-os-<version>-linux-x86_64
 ./emacs-os-<version>-linux-x86_64          # A window, or the terminal without a display
 ./emacs-os-<version>-linux-x86_64 --tui    # Force the terminal version
@@ -46,6 +46,8 @@ chmod +x emacs-os-<version>-linux-x86_64
 .\emacs-os-<version>-windows-x86_64.exe --tui
 .\emacs-os-<version>-windows-x86_64.exe --selftest
 ```
+
+The files are not signed by a registered publisher, so the system asks before the first start. On Windows, choose **More info**, then **Run anyway**. On macOS, try to start the file once, then choose **Open Anyway** in System Settings, Privacy & Security. The first start unpacks Emacs OS into a folder beside the file.
 
 ## Architecture & Build
 

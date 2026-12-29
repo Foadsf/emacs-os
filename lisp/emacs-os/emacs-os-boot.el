@@ -5,6 +5,14 @@
 
 ;;; Code:
 
+;; The Emacs in the macOS bundle can compile Lisp to machine code, but the
+;; bundle has no compiler for it.  Say so before anything else is loaded.
+(defvar native-comp-jit-compilation)
+(defvar native-comp-enable-subr-trampolines)
+(when (featurep 'native-compile)
+  (setq native-comp-jit-compilation nil
+        native-comp-enable-subr-trampolines nil))
+
 (require 'cl-lib)
 (require 'emacs-os-state)
 (require 'emacs-os-theme)
@@ -57,6 +65,8 @@
         (when (emacs-os-rpc-safe "recovery.list_drafts")
           (emacs-os-notify "Recovery" "Some text was not saved last time" "Look for Recovery in Search (Ctrl+K)." 'warning))))
     (when (emacs-os-daemon-ready-p) (emacs-os-session-apply-policy))
+    ;; A program that macOS starts from a terminal does not get the keyboard by itself.
+    (when (eq window-system 'ns) (select-frame-set-input-focus (selected-frame)))
     (redisplay t)
     ;; Instead of the greeting of Emacs.
     (message nil)))

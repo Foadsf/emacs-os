@@ -50,6 +50,7 @@
 ;; ---------------------------------------------------------------------------
 
 (ert-deftest emacs-os-test-version ()
+  (skip-unless (fboundp 'emacs-os-version)) ; macOS: an unchanged GNU Emacs
   "The C core, the runtime information and the Rust workspace agree."
   (let ((version (with-temp-buffer
                    (insert-file-contents (expand-file-name "emacs-os/Cargo.toml" emacs-os-tests--root))

@@ -1,0 +1,65 @@
+name: Emacs OS on a real Mac
+
+# Runs the macOS file on real Macs. Nothing waits for this: GitHub often has no Mac to give.
+# A release that a workflow publishes starts no other workflow, so start this one by hand:
+#   gh workflow run emacs-os-mac-check.yml [-f run=RUN_ID]
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Take the files from this run of the CI or release workflow instead of the latest release"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  run:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          if [ -n "$RUN" ]; then
+            gh run download "$RUN" -n emacs-os-macos-universal -D dist
+          else
+            gh release download -p '*-macos-*' -D dist
+          fi
+          chmod +x dist/*
+          ls -l dist
+      - name: Own architecture, bare PATH
+        run: |
+          codesign --verify --verbose dist/*-macos-${{ matrix.arch }}
+          python3 emacs-os/tests/test_portable_monolith.py dist/*-macos-${{ matrix.arch }}
+      - name: Universal file, bare PATH
+        run: |
+          codesign --verify --verbose dist/*-macos-universal
+          python3 emacs-os/tests/test_portable_monolith.py dist/*-macos-universal
+      - name: Intel file on Apple silicon (Rosetta)
+        if: matrix.arch == 'arm64'
+        run: |
+          codesign --verify --verbose dist/*-macos-x86_64
+          python3 emacs-os/tests/test_portable_monolith.py dist/*-macos-x86_64
+          python3 emacs-os/tests/mac_screens.py dist/*-macos-x86_64 screens/rosetta
+      - name: Every view, and the service
+        run: |
+          EMACS_OS_DATA=$(mktemp -d) dist/*-macos-${{ matrix.arch }} -Q --batch -l emacs-os/tests/emacs-os-tests.el -f ert-run-tests-batch-and-exit
+      - name: Window and terminal
+        run: python3 emacs-os/tests/mac_screens.py dist/*-macos-${{ matrix.arch }} screens
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-${{ matrix.arch }}
+          path: screens

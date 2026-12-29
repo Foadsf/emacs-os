@@ -429,6 +429,7 @@ fn find_emacs_binary(root: &Path) -> PathBuf {
             root.join("bin").join("emacs"),
             root.join("src").join("emacs"),
             root.join("emacs"),
+            root.join("Emacs.app").join("Contents").join("MacOS").join("Emacs"),
             PathBuf::from("/Applications/Emacs.app/Contents/MacOS/Emacs"),
             PathBuf::from("/opt/homebrew/bin/emacs"),
             PathBuf::from("/usr/local/bin/emacs"),
@@ -484,6 +485,24 @@ fn find_helper_dir(root: &Path) -> Option<PathBuf> {
     subdir(subdir(root.join("libexec").join("emacs"))?)
 }
 
+/// The value of EMACSLOADPATH for the bundled Lisp in LISP_DIR.
+fn load_path(lisp_dir: &Path) -> String {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let eos_lisp = lisp_dir.join("emacs-os");
+    let mut dirs = Vec::new();
+    if eos_lisp.exists() {
+        dirs.push(eos_lisp.display().to_string());
+    }
+    dirs.push(lisp_dir.display().to_string());
+    let has_emacs_lisp = ["simple.elc", "simple.el", "simple.el.gz"].iter().any(|n| lisp_dir.join(n).exists());
+    if !has_emacs_lisp {
+        // Emacs.app brings its own Lisp: an empty element stands for it.
+        // Without that, Emacs finds none of its libraries.
+        dirs.push(String::new());
+    }
+    dirs.join(sep)
+}
+
 fn apply_portable_env(cmd: &mut Command, root: &Path, daemon_bin: &Path, data_dir: &Path) {
     cmd.env("EMACS_OS_ROOT", root);
     cmd.env("EMACS_OS_DATA", data_dir);
@@ -493,14 +512,7 @@ fn apply_portable_env(cmd: &mut Command, root: &Path, daemon_bin: &Path, data_di
     let lisp_alt = root.join("lisp");
     let lisp_dir = if lisp.exists() { lisp } else { lisp_alt };
     if lisp_dir.exists() {
-        let eos_lisp = lisp_dir.join("emacs-os");
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let val = if eos_lisp.exists() {
-            format!("{}{}{}", eos_lisp.display(), sep, lisp_dir.display())
-        } else {
-            lisp_dir.display().to_string()
-        };
-        cmd.env("EMACSLOADPATH", val);
+        cmd.env("EMACSLOADPATH", load_path(&lisp_dir));
     }
 
     for etc in [root.join("share").join("emacs").join("etc"), root.join("etc")] {
@@ -550,34 +562,33 @@ fn should_default_to_tui() -> bool {
 }
 
 fn run_selftest(root: &Path, emacs_bin: &Path, daemon_bin: &Path, data_dir: &Path) -> Result<(), String> {
-    if daemon_bin.exists() {
-        let out = Command::new(daemon_bin)
-            .args(["--selftest", "--data-dir"])
-            .arg(data_dir)
-            .output()
-            .map_err(|e| format!("daemon selftest spawn: {}", e))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).to_string());
+    for (what, path) in [("Emacs", emacs_bin), ("the service", daemon_bin)] {
+        if !path.exists() {
+            return Err(format!("{} is missing ({})", what, path.display()));
         }
-        println!("daemon: {}", String::from_utf8_lossy(&out.stdout).trim());
     }
-    if emacs_bin.exists() {
-        let mut cmd = Command::new(emacs_bin);
-        apply_portable_env(&mut cmd, root, daemon_bin, data_dir);
-        let out = cmd
-            .arg("--version")
-            .output()
-            .map_err(|e| format!("emacs --version spawn: {}", e))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).to_string());
-        }
-        let first = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string();
-        println!("emacs: {}", first);
+    let out = Command::new(daemon_bin)
+        .args(["--selftest", "--data-dir"])
+        .arg(data_dir)
+        .output()
+        .map_err(|e| format!("daemon selftest spawn: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).to_string());
     }
+    println!("daemon: {}", String::from_utf8_lossy(&out.stdout).trim());
+
+    // Load the shell, not only `--version`: that also works without any Lisp.
+    let mut cmd = Command::new(emacs_bin);
+    apply_portable_env(&mut cmd, root, daemon_bin, data_dir);
+    let out = cmd
+        .args(["-Q", "--batch", "-l", "emacs-os-boot", "--eval", "(princ (emacs-version))"])
+        .output()
+        .map_err(|e| format!("start Emacs ({}): {}", emacs_bin.display(), e))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || !text.contains("GNU Emacs") {
+        return Err(format!("the shell does not load: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    println!("emacs: {}", text.lines().next().unwrap_or(""));
     println!(
         "launcher: ok (version={}, embedded_bundle={})",
         VERSION, HAS_EMBEDDED_BUNDLE
@@ -646,6 +657,27 @@ mod tests {
         let dir = scratch("blocked");
         fs::create_dir_all(dir.join("a")).unwrap(); // a directory where a file belongs
         assert!(unpack_bundle(&bundle(&[("a", b"x")]), &dir, &|_, _| ()).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_load_path_keeps_the_lisp_of_an_emacs_that_brings_its_own() {
+        let dir = scratch("loadpath");
+        fs::create_dir_all(dir.join("emacs-os")).unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert!(load_path(&dir).ends_with(sep), "no Lisp of Emacs in the bundle: {}", load_path(&dir));
+        fs::write(dir.join("simple.elc"), b"").unwrap();
+        assert!(load_path(&dir).ends_with(&dir.display().to_string()));
+        assert!(load_path(&dir).starts_with(&dir.join("emacs-os").display().to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_selftest_fails_without_emacs() {
+        let dir = scratch("noemacs");
+        let missing = dir.join("no-such-program");
+        let err = run_selftest(&dir, &missing, &missing, &dir).unwrap_err();
+        assert!(err.contains("Emacs is missing"), "{}", err);
         fs::remove_dir_all(&dir).unwrap();
     }
 
