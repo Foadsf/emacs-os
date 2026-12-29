@@ -2,7 +2,9 @@
 
 **Emacs OS** is a hardware- and vendor-agnostic fork of GNU Emacs 30 designed as a self-contained digital workspace where you can live entirely inside one portable executable across both **GUI** and **TUI**.
 
-Every GitHub Release ships dedicated single-file monolithic portable binaries for major platforms and architectures (`linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64`, `macos-universal`) verified with `SHA256SUMS`, requiring zero host installation (no Python, no Node, no package manager). macOS arm64, x86_64, and Universal 2 binaries are cross-compiled, portability-audited, and ad-hoc signed directly on Linux CI runners via Zig, `cargo-zigbuild`, pure-Python `macho.py`, and `rcodesign`.
+Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-aarch64`, `windows-x86_64` and `windows-arm64`, with `SHA256SUMS`. These files contain everything, Emacs included, and need no installation (no Python, no Node, no package manager).
+
+**macOS does not work yet.** The `macos-arm64`, `macos-x86_64` and `macos-universal` files hold only the launcher, the service and the shell. They do not contain Emacs, and they cannot start the shell with an Emacs that is already installed either. They are cross-compiled and ad-hoc signed on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`.
 
 ## Capabilities
 
@@ -28,10 +30,10 @@ Every GitHub Release ships dedicated single-file monolithic portable binaries fo
 
 ## Quick Start
 
-Download the single portable binary for your platform from [Releases](https://github.com/Foadsf/emacs-os/releases):
+Download the portable file for Linux or Windows from [Releases](https://github.com/Foadsf/emacs-os/releases) (the macOS files do not work yet):
 
 ```bash
-# Linux / macOS
+# Linux
 chmod +x emacs-os-<version>-linux-x86_64
 ./emacs-os-<version>-linux-x86_64          # A window, or the terminal without a display
 ./emacs-os-<version>-linux-x86_64 --tui    # Force the terminal version
