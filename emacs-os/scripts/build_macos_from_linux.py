@@ -114,7 +114,8 @@ def stage_emacs_app(arch: str, tools_dir: pathlib.Path, stage: pathlib.Path) -> 
     out = tools_dir / f"emacs-app-{arch}"
     if out.exists():
         shutil.rmtree(out)
-    subprocess.check_call(["7z", "x", "-y", "-bso0", "-bsp0", f"-o{out}", str(dmg)])
+    # 7-Zip refuses the link to /Applications beside the app.
+    subprocess.check_call(["7z", "x", "-y", "-bso0", "-bsp0", "-xr!Applications", f"-o{out}", str(dmg)])
     app = next((p for p in out.rglob("Emacs.app") if p.is_dir()), None)
     if app is None:
         raise RuntimeError(f"no Emacs.app in {dmg.name}")

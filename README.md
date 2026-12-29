@@ -4,7 +4,7 @@
 
 Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64` and `macos-universal`, with `SHA256SUMS`. These files contain everything, Emacs included, and need no installation (no Python, no Node, no package manager).
 
-The macOS files need macOS 12 or later. They are put together on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`, and contain the unchanged GNU Emacs 30.2 from [emacs-builds](https://github.com/jimeh/emacs-builds/releases/tag/Emacs-30.2) ([source](https://github.com/emacs-mirror/emacs/tree/emacs-30.2)) with the shell and the service of Emacs OS. The macOS files of v0.6.0 and earlier do not work.
+The macOS files need macOS 13 or later. They are put together on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`, and contain the unchanged GNU Emacs 30.2 from [emacs-builds](https://github.com/jimeh/emacs-builds/releases/tag/Emacs-30.2) ([source](https://github.com/emacs-mirror/emacs/tree/emacs-30.2)) with the shell and the service of Emacs OS. The macOS files of v0.6.0 and earlier do not work.
 
 ## Capabilities
 
