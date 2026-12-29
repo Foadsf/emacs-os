@@ -26,9 +26,9 @@ def window(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
     report = out / "window.txt"
     shots = "".join(f'({cmd}) (sit-for 1.5) (call-process "/usr/sbin/screencapture" nil nil nil "-x" "{out / view}.png")'
                     for view, cmd in VIEWS.items())
-    body = (f'(emacs-os-dashboard-open) (let ((home (buffer-name (window-buffer (selected-window))))) {shots}'
-            '(format "STARTED system=%s window=%s buffer=%s size=%sx%s font=%s" system-type window-system home '
-            '(frame-pixel-width) (frame-pixel-height) (face-attribute (quote default) :family)))')
+    body = (f'(let ((home (buffer-name (window-buffer (selected-window)))) (focus (frame-focus-state))) {shots}'
+            '(format "STARTED system=%s window=%s buffer=%s size=%sx%s font=%s focus=%s" system-type window-system home '
+            '(frame-pixel-width) (frame-pixel-height) (face-attribute (quote default) :family) focus))')
     p = subprocess.Popen([exe, "--gui", "--eval", lisp(report, body)], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
@@ -38,7 +38,7 @@ def window(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
         log, _ = p.communicate()
     text = report.read_text() if report.is_file() else "NO REPORT"
     print("WINDOW:", text, "\n", log)
-    return text.startswith("STARTED") and "window=ns" in text and "Emacs OS Home" in text
+    return text.startswith("STARTED") and "window=ns" in text and "Emacs OS Home" in text and "focus=t" in text
 
 
 def terminal(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
