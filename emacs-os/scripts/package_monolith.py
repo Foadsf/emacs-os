@@ -292,7 +292,14 @@ def collect_linux_runtime(emacs_bin: pathlib.Path, stage: pathlib.Path) -> None:
         shutil.copy2(src, schemas / src.name)
     compiler = shutil.which("glib-compile-schemas") or next(map(str, pathlib.Path("/usr/lib").glob("*/glib-2.0/glib-compile-schemas")))
     subprocess.check_call([compiler, str(schemas)])
-    shutil.copytree("/lib/terminfo", stage / "share" / "terminfo")
+    # The common terminals; their directory differs between releases of Debian and Ubuntu.
+    for name in subprocess.check_output(["dpkg", "-L", "ncurses-base"], text=True).splitlines():
+        if "/terminfo/" in name and pathlib.Path(name).is_file():
+            dst = stage / "share" / "terminfo" / name.split("/terminfo/")[1]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(name, dst)
+    if not (stage / "share" / "terminfo" / "x" / "xterm-256color").is_file():
+        raise RuntimeError("the description of xterm-256color is missing")
 
     # The licences of what we pass on.
     licenses = stage / "share" / "licenses"
