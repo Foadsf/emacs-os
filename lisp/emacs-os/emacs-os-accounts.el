@@ -218,7 +218,7 @@
           (emacs-os-auth--start-poller (alist-get 'flow_id emacs-os-auth--active-flow) remember))
       (emacs-os-rpc-error
        (if (not (equal provider "google"))
-           ;; Linux may have no program for the sign-in page.  A code needs none.
+           ;; A Linux build without the web engine may have no program for the page.  A code needs none.
            (if (eq system-type 'gnu/linux)
                (emacs-os-oauth-login-device provider)
              (emacs-os-notify "Accounts" "Sign-in did not start" (emacs-os-error-text err) 'error))

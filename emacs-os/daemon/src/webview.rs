@@ -10,8 +10,8 @@
 //!   and positioned centered inside the Emacs OS window bounds.
 //! - macOS: Bundled SDK-free `objc_rt` native `WKWebView` helper (built on Linux via Zig)
 //!   with non-persistent ephemeral `WKWebsiteDataStore`.
-//! - Linux: Isolated Chromium/Edge `--app=` with `--user-data-dir=<enclave-profile>` and
-//!   matching window geometry.
+//! - Linux: Bundled WebKitGTK window (emacs-os/linux/web_start.c), whose windows share one
+//!   server per profile.  A build without it uses an installed Chromium or Edge like Windows.
 
 use chrono::Utc;
 use rand::RngCore;
@@ -56,6 +56,8 @@ struct ManagedView {
 pub struct WebViewManager {
     sessions: HashMap<String, ManagedView>,
     ephemeral_profile_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    used_profiles: std::collections::BTreeSet<PathBuf>,
 }
 
 impl WebViewManager {
@@ -63,6 +65,8 @@ impl WebViewManager {
         Self {
             sessions: HashMap::new(),
             ephemeral_profile_dir: None,
+            #[cfg(target_os = "linux")]
+            used_profiles: Default::default(),
         }
     }
 
@@ -120,6 +124,8 @@ impl WebViewManager {
             .spawn()
             .map_err(|e| format!("Failed to launch embedded WebView ({}): {}", backend, e))?;
         let pid = child.id();
+        #[cfg(target_os = "linux")]
+        self.used_profiles.insert(profile_dir.clone());
         let id = format!(
             "{}-{}",
             if opts.is_auth { "wv-auth" } else { "wv" },
@@ -226,6 +232,10 @@ impl WebViewManager {
     /// Close all enclave WebViews and wipe any ephemeral per-session web profile from disk.
     pub fn clear_session(&mut self) -> bool {
         self.close_all();
+        #[cfg(target_os = "linux")]
+        for dir in std::mem::take(&mut self.used_profiles) {
+            end_server(&dir);
+        }
         if let Some(dir) = self.ephemeral_profile_dir.take() {
             for _ in 0..5 {
                 if fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
@@ -245,6 +255,23 @@ impl Drop for WebViewManager {
     }
 }
 
+fn bundled_helper() -> Option<PathBuf> {
+    let helper = std::env::current_exe().ok()?.parent()?.join(if cfg!(windows) {
+        "emacs-os-webview.exe"
+    } else {
+        "emacs-os-webview"
+    });
+    helper.is_file().then_some(helper)
+}
+
+/// On Linux the windows of a profile share a server, which stays a while for the next one.
+#[cfg(target_os = "linux")]
+fn end_server(profile_dir: &Path) {
+    if let Some(helper) = bundled_helper().filter(|_| profile_dir.join("run").is_dir()) {
+        let _ = Command::new(helper).arg("--quit").arg(profile_dir).status();
+    }
+}
+
 fn detect_webview_command(
     url: &str,
     title: Option<&str>,
@@ -256,23 +283,14 @@ fn detect_webview_command(
     let x = opts.x.unwrap_or(180);
     let y = opts.y.unwrap_or(100);
 
-    // 1. Prefer bundled native macOS WKWebView helper when present beside daemon.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let helper = dir.join(if cfg!(windows) {
-                "emacs-os-webview.exe"
-            } else {
-                "emacs-os-webview"
-            });
-            if helper.is_file() {
-                let mut c = Command::new(helper);
-                c.arg(url)
-                    .arg(profile_dir)
-                    .arg(format!("{},{},{},{}", x, y, w, h))
-                    .arg(title.unwrap_or(if opts.is_auth { "Emacs OS Sign-In" } else { "Emacs OS WebView" }));
-                return Ok(("native-webview-helper", c));
-            }
-        }
+    // 1. Prefer the bundled window (macOS and Linux) when present beside the daemon.
+    if let Some(helper) = bundled_helper() {
+        let mut c = Command::new(helper);
+        c.arg(url)
+            .arg(profile_dir)
+            .arg(format!("{},{},{},{}", x, y, w, h))
+            .arg(title.unwrap_or(if opts.is_auth { "Emacs OS Sign-In" } else { "Emacs OS WebView" }));
+        return Ok(("native-webview-helper", c));
     }
 
     #[cfg(windows)]
