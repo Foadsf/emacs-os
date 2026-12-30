@@ -10,6 +10,16 @@ on:
         description: "Release tag (e.g. v0.6.5)"
         required: true
         default: "v0.6.5"
+  # Only the Windows files are built and tested then; nothing is published.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/emacs-os-release.yml
+      - emacs-os/daemon/src/console.rs
+      - emacs-os/launcher/**
+      - emacs-os/tests/windows_*
+      - lisp/emacs-os/emacs-os-console.el
+      - src/w32*
 
 permissions:
   contents: write
@@ -17,6 +27,7 @@ permissions:
 jobs:
   build-linux:
     name: Monolith Linux (${{ matrix.arch }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -138,7 +149,7 @@ jobs:
       - name: Package Single-File Windows Portable Monolith
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag }}" }
+          $ver = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "${{ inputs.tag || 'test' }}" }
           $out = "dist/emacs-os-$ver-windows-${{ matrix.arch }}.exe"
           $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
           $ucrtBin = Join-Path $msysRoot "${{ matrix.msys_sub }}\bin"
@@ -157,9 +168,13 @@ jobs:
         with:
           name: emacs-os-windows-${{ matrix.arch }}
           path: dist/emacs-os-*-windows-${{ matrix.arch }}.exe
+      - name: Screen and Keyboard of the Console
+        shell: pwsh
+        run: python emacs-os/tests/windows_console.py (Get-Item dist/emacs-os-*-windows-*.exe)
 
   build-macos-from-linux:
     name: Monolith macOS Universal 2 (arm64 + x86_64 via Linux Zig + rcodesign)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -179,6 +194,7 @@ jobs:
 
   publish-release:
     name: Publish Monolithic Release & SHA256SUMS
+    if: github.event_name != 'pull_request'
     needs: [build-linux, build-windows, build-macos-from-linux]
     runs-on: ubuntu-24.04
     steps:

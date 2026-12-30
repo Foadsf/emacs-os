@@ -163,8 +163,10 @@ key_event (KEY_EVENT_RECORD *event, struct input_event *emacs_ev, int *isdead)
       return 0;
     }
 
-  /* Ignore keystrokes we fake ourself; see below.  */
-  if (faked_key == event->wVirtualKeyCode)
+  /* Ignore keystrokes we fake ourself; see below.
+     Characters that no key types (pasted text, input methods) have
+     wVirtualKeyCode 0, like FAKED_KEY when there is none.  */
+  if (event->wVirtualKeyCode != 0 && faked_key == event->wVirtualKeyCode)
     {
       faked_key = 0;
       return 0;
@@ -311,35 +313,61 @@ key_event (KEY_EVENT_RECORD *event, struct input_event *emacs_ev, int *isdead)
 	     alphabetic characters to non-ascii characters.  */
 	  if ('A' <= event->wVirtualKeyCode && event->wVirtualKeyCode <= 'Z')
 	    {
-	      event->uChar.AsciiChar = event->wVirtualKeyCode;
+	      /* The whole character, not only its low byte.  */
+	      event->uChar.UnicodeChar = event->wVirtualKeyCode;
 	      if ((event->dwControlKeyState & SHIFT_PRESSED) == 0)
-		event->uChar.AsciiChar += ('a' - 'A');
+		event->uChar.UnicodeChar += ('a' - 'A');
 	    }
 	  /* Try to handle unrecognized keystrokes by determining the
              base character (ie. translating the base key plus shift
              modifier).  */
 	  else if (event->uChar.AsciiChar == 0)
-	    w32_kbd_patch_key (event, -1);
+	    {
+	      w32_kbd_patch_key (event, -1);
+	      /* That sets the low byte last.  */
+	      if (event->uChar.AsciiChar > 0)
+		event->uChar.UnicodeChar = event->uChar.AsciiChar;
+	    }
 	}
 
-      if (event->uChar.AsciiChar == 0)
+      /* With Unicode input the low byte alone says nothing: that of
+	 U+672C is a comma, that of U+0100 is 0.  */
+      if (w32_console_unicode_input
+	  ? event->uChar.UnicodeChar == 0
+	  : event->uChar.AsciiChar == 0)
 	{
 	  emacs_ev->kind = NO_EVENT;
 	  return 0;
 	}
-      else if (event->uChar.AsciiChar > 0)
+      else if (w32_console_unicode_input
+	       ? event->uChar.UnicodeChar < 128
+	       : event->uChar.AsciiChar > 0)
 	{
 	  /* Pure ASCII characters < 128.  */
 	  emacs_ev->kind = ASCII_KEYSTROKE_EVENT;
 	  emacs_ev->code = event->uChar.AsciiChar;
 	}
-      else if (event->uChar.UnicodeChar > 0
-	       && w32_console_unicode_input)
+      else if (w32_console_unicode_input)
 	{
 	  /* Unicode codepoint; only valid if we are using Unicode
-	     console input mode.  */
+	     console input mode.  Characters beyond the BMP come as two
+	     events, one for each surrogate.  */
+	  static wchar_t high_surrogate = 0;
+	  wchar_t c = event->uChar.UnicodeChar;
+
+	  if (IS_HIGH_SURROGATE (c))
+	    {
+	      high_surrogate = c;
+	      emacs_ev->kind = NO_EVENT;
+	      return 0;
+	    }
 	  emacs_ev->kind = MULTIBYTE_CHAR_KEYSTROKE_EVENT;
-	  emacs_ev->code = event->uChar.UnicodeChar;
+	  if (IS_LOW_SURROGATE (c) && high_surrogate)
+	    emacs_ev->code = (0x10000 + ((high_surrogate - 0xD800) << 10)
+			      + (c - 0xDC00));
+	  else
+	    emacs_ev->code = c;
+	  high_surrogate = 0;
 	}
       else
 	{
