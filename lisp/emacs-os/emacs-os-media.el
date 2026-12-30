@@ -48,6 +48,15 @@
              (emacs-os-ui--close-companion (selected-window))
              (hexl-find-file (emacs-os--enclave-abs-path rel))))))))
 
+(defconst emacs-os-media-companion
+  '("*Emacs OS Preview*" emacs-os-media--render-preview
+    :follow t :min 56 :max 110 :pane 46 :share 0.45 :below 30 :below-share 0.45)
+  "Preview of the current file of a list.")
+
+(defun emacs-os-media--render-preview ()
+  "Fill the preview."
+  (emacs-os-files-insert-preview (emacs-os-ui-followed)))
+
 (defun emacs-os-media--insert-library (kind open empty)
   "Insert the list of all files of KIND; OPEN shows one.
 EMPTY is the text for an empty list."
@@ -122,7 +131,8 @@ EMPTY is the text for an empty list."
   "Show the tags and the files that match QUERY."
   (interactive)
   (setq emacs-os-tags--query (or query ""))
-  (emacs-os-ui-show "*Emacs OS Tags*" #'emacs-os-tags--render :keymap emacs-os-tags-mode-map :max-width 140))
+  (emacs-os-ui-show "*Emacs OS Tags*" #'emacs-os-tags--render :keymap emacs-os-tags-mode-map
+                    :companion '("*Emacs OS Tagged Files*" emacs-os-tags--render-files :min 50 :max 100 :pane 50 :share 0.42)))
 
 (defun emacs-os-tags--render ()
   "Fill the tags view."
@@ -141,19 +151,34 @@ EMPTY is the text for an empty list."
                                      (lambda () (emacs-os-tags-open (unless (equal name query) name)))
                                      :primary (equal name query))))
                tags)))
-    (unless (string-empty-p query)
-      (let ((files (emacs-os-rpc "tags.query" `((query . ,query)))))
-        (emacs-os-ui-insert-heading query (format (if (= (length files) 1) "%d file" "%d files") (length files)))
-        (insert "\n")
-        (dolist (rel files)
-          (emacs-os-ui-insert-row
-           `((,(file-name-nondirectory rel) :flex 2 :icon ,(emacs-os-files--icon-for rel nil))
-             (,(emacs-os-files--parent rel) :flex 1 :from 60 :face emacs-os-muted-face))
-           :id rel :data rel :action (lambda () (emacs-os-open-enclave-file rel))
-           :controls (list (emacs-os-ui-link "Change tags"
-                                             (lambda ()
-                                               (emacs-os-tags-tag-file-interactive (list rel))
-                                               (emacs-os-ui-refresh))))))))))
+    (when (and tags (not (emacs-os-ui-companion-p)))
+      (emacs-os-tags--insert-files query tags))))
+
+(defun emacs-os-tags--render-files ()
+  "Fill the pane with the files that match, or all that have a tag."
+  (emacs-os-tags--insert-files emacs-os-tags--query (emacs-os-rpc "tags.list")))
+
+(defun emacs-os-tags--insert-files (query tags)
+  "Insert the files that match QUERY, or if it is empty those with any of TAGS."
+  (let* ((all (string-empty-p query))
+         (files (if all
+                    (seq-uniq (mapcan (lambda (tag) (append (emacs-os-rpc-safe "tags.query" `((query . ,(alist-get 'tag tag)))) nil))
+                                      (seq-take tags 40)))
+                  (emacs-os-rpc "tags.query" `((query . ,query))))))
+    (emacs-os-ui-insert-heading (if all "Files with tags" query) (format (if (= (length files) 1) "%d file" "%d files") (length files)))
+    (insert "\n")
+    (unless files (emacs-os-ui-insert-note (if all "None yet." "No file has these tags.")))
+    (dolist (rel files)
+      (emacs-os-ui-insert-row
+       `((,(file-name-nondirectory rel) :flex 2 :icon ,(emacs-os-files--icon-for rel nil))
+         (,(emacs-os-files--parent rel) :flex 1 :from 60 :face emacs-os-muted-face))
+       :id rel :data rel :action (lambda () (emacs-os-open-enclave-file rel))
+       :controls (list (emacs-os-ui-link "Change tags"
+                                         (lambda ()
+                                           (emacs-os-tags-tag-file-interactive (list rel))
+                                           (emacs-os-ui-render "*Emacs OS Tags*")
+                                           (when (get-buffer-window "*Emacs OS Tagged Files*")
+                                             (emacs-os-ui-render "*Emacs OS Tagged Files*")))))))))
 
 (defun emacs-os-tags-query-interactive ()
   "Find files by their tags."
@@ -265,7 +290,9 @@ EMPTY is the text for an empty list."
 
 (defun emacs-os-pdf--show ()
   "Show the PDF view."
-  (emacs-os-ui-show "*Emacs OS PDF*" #'emacs-os-pdf-render :keymap emacs-os-pdf-mode-map))
+  (emacs-os-ui-show "*Emacs OS PDF*" #'emacs-os-pdf-render :keymap emacs-os-pdf-mode-map
+                    :tall (and emacs-os-pdf--rel t)
+                    :companion (unless emacs-os-pdf--rel emacs-os-media-companion)))
 
 (defun emacs-os-pdf--redraw ()
   "Fill the PDF view again and go to its top."
@@ -288,7 +315,9 @@ EMPTY is the text for an empty list."
             emacs-os-pdf--page (max 1 (min emacs-os-pdf--page total)))
       (emacs-os-ui-insert-header
        'pdf (file-name-nondirectory rel)
-       (concat (format "Page %d of %d" emacs-os-pdf--page total)
+       (concat (let ((beside (if emacs-os-pdf--organize 1 (emacs-os-pdf--beside))))
+                 (if (> beside 1) (format "Pages %d to %d of %d" emacs-os-pdf--page (+ emacs-os-pdf--page beside -1) total)
+                   (format "Page %d of %d" emacs-os-pdf--page total)))
                (if (alist-get 'dirty info) ", changes not saved" "")))
       (emacs-os-ui-insert-pills
        (emacs-os-ui-pill "All PDFs" nil (lambda () (emacs-os-pdf-open)))
@@ -312,18 +341,32 @@ EMPTY is the text for an empty list."
           (emacs-os-pdf--render-pages info)
         (emacs-os-pdf--render-page)))))
 
+(defun emacs-os-pdf--beside ()
+  "Return how many pages the window can show side by side."
+  (if (and (display-graphic-p) (<= emacs-os-pdf--zoom 1.0))
+      (max 1 (min 3 (- emacs-os-pdf--total emacs-os-pdf--page -1)
+                  (/ (emacs-os-ui-window-pixels (emacs-os-ui--window)) (emacs-os-ui-px 590))))
+    1))
+
 (defun emacs-os-pdf--render-page ()
-  "Insert the current page."
-  (let* ((window (emacs-os-ui--window))
+  "Insert the current page, and the next ones beside it if there is room."
+  (let* ((window (emacs-os-ui--window)) (beside (emacs-os-pdf--beside)) (gap (emacs-os-ui-px 14))
          (width (round (* emacs-os-pdf--zoom
-                          (min (- (window-body-width window t) 8) (emacs-os-ui-px 900)))))
-         (page (emacs-os-rpc "pdf.page" `((rel_path . ,emacs-os-pdf--rel) (page . ,emacs-os-pdf--page)
-                                          (dark_paper . ,(if emacs-os-pdf--dark t :false))
-                                          (width_px . ,(if (display-graphic-p) width 0)))))
+                          (min (/ (- (emacs-os-ui-window-pixels window) (* gap (1- beside))) beside) (emacs-os-ui-px 900)))))
+         (load (lambda (n) (emacs-os-rpc "pdf.page" `((rel_path . ,emacs-os-pdf--rel) (page . ,n)
+                                                      (dark_paper . ,(if emacs-os-pdf--dark t :false))
+                                                      (width_px . ,(if (display-graphic-p) width 0))))))
+         (page (funcall load emacs-os-pdf--page))
          (file (alist-get 'render_path page)))
     (cond
      ((and (display-graphic-p) (equal (alist-get 'render_kind page) "png") (file-readable-p file))
-      (insert-image (create-image file 'png nil :scale 1 :width width) (or (alist-get 'text page) " "))
+      ;; Without an ascent, pages of different heights begin at the same height.
+      (insert-image (create-image file 'png nil :scale 1 :width width :ascent 0) (or (alist-get 'text page) " "))
+      (dotimes (i (1- beside))
+        (let* ((next (funcall load (+ emacs-os-pdf--page i 1))) (file (alist-get 'render_path next)))
+          (when (and file (equal (alist-get 'render_kind next) "png") (file-readable-p file))
+            (insert (propertize " " 'display `(space :width (,gap))))
+            (insert-image (create-image file 'png nil :scale 1 :width width :ascent 0) (or (alist-get 'text next) " ")))))
       (insert "\n"))
      (t
       (when (display-graphic-p)
@@ -495,7 +538,10 @@ EMPTY is the text for an empty list."
   "Show SHEET of document REL, or the list of documents."
   (interactive)
   (setq emacs-os-office--rel rel emacs-os-office--sheet sheet emacs-os-office--row 0 emacs-os-office--column 0)
-  (emacs-os-ui-show "*Emacs OS Office*" #'emacs-os-office--render :keymap emacs-os-office-mode-map))
+  (emacs-os-ui-show "*Emacs OS Office*" #'emacs-os-office--render :keymap emacs-os-office-mode-map
+                    ;; A sheet uses the whole width, a text is read in lines that are not too long.
+                    :max-width (unless (or (null rel) (emacs-os-office--spreadsheet-p)) 110)
+                    :companion (unless rel emacs-os-media-companion)))
 
 (defun emacs-os-office--spreadsheet-p ()
   "Return non-nil if the document is a spreadsheet."
@@ -645,7 +691,9 @@ EMPTY is the text for an empty list."
   "Show picture REL, or the list of pictures."
   (interactive)
   (setq emacs-os-pic--rel rel)
-  (emacs-os-ui-show "*Emacs OS Pictures*" #'emacs-os-pictures-render :keymap emacs-os-pictures-mode-map))
+  (emacs-os-ui-show "*Emacs OS Pictures*" #'emacs-os-pictures-render :keymap emacs-os-pictures-mode-map
+                    :tall (and rel t)
+                    :companion (unless rel emacs-os-media-companion)))
 
 (defun emacs-os-pictures-render ()
   "Fill the picture view."
@@ -791,7 +839,7 @@ pixel; two of them make a line of text."
         (if rel (emacs-os-rpc "music.play" `((rel_path . ,rel))) (emacs-os-rpc "music.status")))
   (emacs-os-ui-show "*Emacs OS Music*" #'emacs-os-music-render
                     :keymap emacs-os-music-mode-map
-                    :companion '("*Emacs OS Queue*" emacs-os-music--render-queue 0.42 110))
+                    :companion '("*Emacs OS Queue*" emacs-os-music--render-queue :min 58 :max 120 :pane 44 :share 0.5))
   (emacs-os-music--follow))
 
 (defun emacs-os-music--playing-p ()

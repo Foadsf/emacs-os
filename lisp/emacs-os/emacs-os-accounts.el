@@ -54,7 +54,7 @@
   "Show the accounts."
   (interactive)
   (emacs-os-ui-show emacs-os-accounts-buffer #'emacs-os-accounts-render
-                    :companion '("*Emacs OS Connected*" emacs-os-accounts--render-status 0.5 120))
+                    :companion '("*Emacs OS Connected*" emacs-os-accounts--render-status :min 58 :max 90 :pane 54 :share 0.5))
   (emacs-os-auth--focus))
 
 (defun emacs-os-accounts--redraw ()
@@ -351,7 +351,9 @@
   "Get the files of the current folder and show them."
   (let ((provider emacs-os-cloud--provider) (path emacs-os-cloud--path))
     (setq emacs-os-cloud--items 'loading)
-    (emacs-os-ui-show "*Emacs OS Cloud Drive*" #'emacs-os-cloud--render :max-width 140)
+    (emacs-os-ui-show "*Emacs OS Cloud Drive*" #'emacs-os-cloud--render
+                      :companion (and provider '("*Emacs OS Cloud File*" emacs-os-cloud--render-item
+                                                 :follow t :min 60 :max 110 :pane 44 :pane-max 90 :share 0.55)))
     (when provider
       (cl-flet ((finish (items)
                   (when (and (equal provider emacs-os-cloud--provider) (eq path emacs-os-cloud--path))
@@ -360,6 +362,19 @@
         (emacs-os-ui-async "Loading files" "cloud.drive.list"
                            `((provider . ,provider) ,@(and path `((folder_id . ,(caar path)))))
                            #'finish #'finish)))))
+
+(defun emacs-os-cloud--render-item ()
+  "Fill the pane with the current cloud file."
+  (let ((item (emacs-os-ui-followed)))
+    (if (not (consp item))
+        (emacs-os-ui-insert-empty 'cloud "Cloud file" "Select a file to see more about it.")
+      (let ((id (alist-get 'id item)) (name (alist-get 'name item)) (dirp (alist-get 'is_folder item)))
+        (emacs-os-ui-insert-header (car (emacs-os-files--icon-for name dirp)) name
+                                   (concat (if dirp "Folder" (emacs-os-files--human-size (alist-get 'size item)))
+                                           ", " (emacs-os-ui-when (alist-get 'modified item) t)))
+        (unless dirp
+          (emacs-os-ui-insert-pills
+           (emacs-os-ui-pill "Copy to the workspace" 'folder (lambda () (emacs-os-cloud--download id name)) :primary t)))))))
 
 (defun emacs-os-cloud--render ()
   "Fill the list of cloud files."

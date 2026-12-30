@@ -116,6 +116,89 @@ A copied text of 32 KB once blocked the clipboard view for minutes."
     (should (< (- (float-time) start) 1)))
   (should (equal (emacs-os-ui-truncate "short\ntext" 40) "short text")))
 
+(ert-deftest emacs-os-test-views-follow-the-width-behind-a-prompt ()
+  "A view gets its new width while a prompt is open, and the layout after it."
+  (unwind-protect
+      (cl-letf* ((prompt t) (synced 0)
+                 ((symbol-function 'active-minibuffer-window) (lambda () prompt))
+                 ((symbol-function 'emacs-os-sidebar-sync-width) (lambda () (cl-incf synced))))
+        (emacs-os-ui-show "*Width*" (lambda () (insert (make-string (emacs-os-ui-window-width) ?x))))
+        (let ((before (buffer-size)))
+          (split-window-right)
+          (emacs-os-ui--follow-size)
+          (should (< (buffer-size) before))
+          (should (= synced 0))
+          (should (memq #'emacs-os-ui--resized minibuffer-exit-hook))
+          (setq prompt nil)
+          (emacs-os-ui--follow-size)
+          (should (= synced 1))
+          (should-not (memq #'emacs-os-ui--resized minibuffer-exit-hook))))
+    (remove-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+    (delete-other-windows)
+    (when (get-buffer "*Width*") (kill-buffer "*Width*"))))
+
+(ert-deftest emacs-os-test-place-of-a-pane ()
+  "A pane goes where the shape of the window has room, and nothing is stretched."
+  (let ((options '(:min 56 :max 110 :pane 46 :pane-max 90 :share 0.45 :below 30)))
+    (should (eq (car (emacs-os-ui-place-pane options 200 40)) 'right))
+    (should (eq (car (emacs-os-ui-place-pane options 90 60)) 'below))
+    (should (eq (car (emacs-os-ui-place-pane options 110 70)) 'below))
+    (should-not (emacs-os-ui-place-pane options 80 24))
+    (should-not (emacs-os-ui-place-pane '(:min 56 :pane 46) 80 60))
+    (cl-loop
+     for width from 40 to 400 by 7 do
+     (cl-loop
+      for height from 10 to 90 by 5
+      for place = (emacs-os-ui-place-pane options width height) do
+      (ert-info ((format "%dx%d %S" width height place))
+        (when (eq (car place) 'right)
+          (let ((main (* width (cdr place))))
+            (should (>= (round main) 56))
+            (should (>= (round (- width main)) 46))
+            ;; Beyond what both can use, both get the same share of it.
+            (when (> width 200)
+              (should (< (abs (- (- main 110) (- width main 90))) 1.0))))))))))
+
+(ert-deftest emacs-os-test-grid-of-cards ()
+  "The cards of Home show all they have as soon as there is room."
+  (let ((needs '(3 2 4 6 1 2)))
+    (should (= 1 (car (emacs-os-ui-card-grid needs 76 58))))
+    (should (= 2 (car (emacs-os-ui-card-grid needs 76 20))))
+    (should (= 3 (car (emacs-os-ui-card-grid needs 214 34))))
+    (cl-loop
+     for width from 30 to 400 by 9 do
+     (cl-loop
+      for height from 8 to 90 by 3
+      for (columns . lines) = (emacs-os-ui-card-grid needs width height) do
+      (ert-info ((format "%dx%d %d %S" width height columns lines))
+        (should (= (* columns (length lines)) 6))
+        (should (or (= columns 1) (>= (/ (- width (* 2 (1- columns))) columns) 28)))
+        ;; Never higher than the window, except with the least that a card shows.
+        (should (or (<= (+ (* 2 (length lines)) (apply #'+ lines)) height)
+                    (cl-every (lambda (n) (= n 2)) lines))))))))
+
+(ert-deftest emacs-os-test-top-bar-follows-the-width ()
+  "The text of the top bar changes with the width, or Emacs does not draw it again."
+  (let ((tab-bar-format '(tab-bar-format-tabs emacs-os--align-right emacs-os--iso-week-clock)) (width 100))
+    (cl-letf (((symbol-function 'frame-width) (lambda (&rest _) width))
+              ((symbol-function 'frame-inner-width) (lambda (&rest _) width)))
+      (let ((before (nth 2 (car (emacs-os--align-right)))))
+        (setq width 140)
+        (let ((after (nth 2 (car (emacs-os--align-right)))))
+          (should-not (equal before after))
+          (should (equal 40 (- (car (plist-get (cdr (get-text-property 0 'display after)) :align-to))
+                               (car (plist-get (cdr (get-text-property 0 'display before)) :align-to))))))))))
+
+(ert-deftest emacs-os-test-long-paths-break-at-their-parts ()
+  "A path that is too long continues on the next line, and none of it is lost."
+  (let ((path "C:\\Users\\someone\\AppData\\Local\\EmacsOS\\data\\users\\files"))
+    (should (equal (emacs-os-ui--pieces path 200) (list path)))
+    (should (equal (emacs-os-ui--pieces "two words/and more" 5) '("two words/and more")))
+    (let ((pieces (emacs-os-ui--pieces path 24)))
+      (should (> (length pieces) 1))
+      (should (equal (string-join pieces) path))
+      (should (cl-every (lambda (p) (<= (string-width p) 24)) pieces)))))
+
 (ert-deftest emacs-os-test-terminal-keys ()
   "Escape and most function keys reach the program in the terminal."
   (should (eq (keymap-lookup term-raw-map "<escape>") #'emacs-os-terminal-escape))

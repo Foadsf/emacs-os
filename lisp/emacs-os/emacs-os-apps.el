@@ -45,7 +45,7 @@
 (defun emacs-os-tasks-open ()
   "Show the task board."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Tasks*" #'emacs-os-tasks-render :keymap emacs-os-tasks-mode-map))
+  (emacs-os-ui-show "*Emacs OS Tasks*" #'emacs-os-tasks-render :keymap emacs-os-tasks-mode-map :tall t))
 
 (defun emacs-os-tasks--priority-color (priority)
   "Return the palette key for PRIORITY."
@@ -97,27 +97,32 @@
      (and (alist-get "Done" columns nil nil #'equal)
           (emacs-os-ui-pill "Clear done" nil #'emacs-os-tasks-clear-done)))
     (insert "\n")
-    (if (< width 84)
+    (if (< width 56)
         (dolist (column columns)
           (emacs-os-ui-insert-heading (car column) (number-to-string (length (cdr column))))
           (if (cdr column)
               (dolist (task (cdr column))
-                (insert (emacs-os-tasks--card task (min width 90)) "\n"))
+                (insert (emacs-os-tasks--card task width) "\n"))
             (emacs-os-ui-insert-note "Nothing here.")))
-      (let* ((gap 2) (w (/ (- width (* 3 gap)) 4.0)) (w (if (display-graphic-p) w (floor w))))
-        (dotimes (i 4)
-          (let ((column (nth i columns)))
-            (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ w gap)))))
-            (insert (propertize (car column) 'face 'emacs-os-subtitle-face)
-                    (propertize (format "  %d" (length (cdr column))) 'face 'emacs-os-muted-face))))
-        (insert "\n")
-        (emacs-os-ui-insert-rule)
-        (dotimes (row (apply #'max 1 (mapcar (lambda (c) (length (cdr c))) columns)))
-          (dotimes (i 4)
-            (when-let* ((task (nth row (cdr (nth i columns)))))
+      (let* ((gap 2)
+             ;; Side by side, or two by two in a window that is narrow, or high for its width.
+             (across (if (or (< width 100) (> (* (emacs-os-ui-window-height) (if (display-graphic-p) 3 2)) (* 1.2 width))) 2 4))
+             (w (/ (- width (* (1- across) gap)) (float across))) (w (if (display-graphic-p) w (floor w))))
+        (dolist (group (seq-partition columns across))
+          (dotimes (i across)
+            (let ((column (nth i group)))
               (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ w gap)))))
-              (insert (emacs-os-tasks--card task w))))
-          (insert (if (display-graphic-p) (propertize "\n" 'line-spacing 6) "\n")))))))
+              (insert (propertize (car column) 'face 'emacs-os-subtitle-face)
+                      (propertize (format "  %d" (length (cdr column))) 'face 'emacs-os-muted-face))))
+          (insert "\n")
+          (emacs-os-ui-insert-rule)
+          (dotimes (row (apply #'max 1 (mapcar (lambda (c) (length (cdr c))) group)))
+            (dotimes (i across)
+              (when-let* ((task (nth row (cdr (nth i group)))))
+                (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ w gap)))))
+                (insert (emacs-os-tasks--card task w))))
+            (insert (if (display-graphic-p) (propertize "\n" 'line-spacing 6) "\n")))
+          (insert "\n"))))))
 
 (defun emacs-os-tasks--redraw ()
   "Fill the board again if it is visible."
@@ -212,8 +217,17 @@
 (defun emacs-os-notes-open ()
   "Show the notes."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Notes*" #'emacs-os-notes--render :keymap emacs-os-notes-mode-map :max-width 130)
+  (emacs-os-ui-show "*Emacs OS Notes*" #'emacs-os-notes--render :keymap emacs-os-notes-mode-map
+                    :companion '("*Emacs OS Note*" emacs-os-notes--render-preview
+                                 :follow t :min 50 :max 90 :pane 50 :share 0.4 :below 30 :below-share 0.45))
   (emacs-os-ui-first-item))
+
+(defun emacs-os-notes--render-preview ()
+  "Fill the pane with the current note."
+  (let ((note (emacs-os-ui-followed)))
+    (if (not (consp note))
+        (emacs-os-ui-insert-empty 'notes "Preview" "Select a note to read it here.")
+      (emacs-os-files-insert-preview note #'emacs-os-files-open-path))))
 
 (defun emacs-os-notes--render ()
   "Fill the list of notes."
@@ -285,7 +299,23 @@
 (defun emacs-os-recovery-open ()
   "Show the texts that were not saved when Emacs OS ended."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Recovery*" #'emacs-os-recovery--render :max-width 130))
+  (emacs-os-ui-show "*Emacs OS Recovery*" #'emacs-os-recovery--render
+                    :companion (and (emacs-os-rpc-safe "recovery.list_drafts")
+                                    '("*Emacs OS Unsaved Text*" emacs-os-recovery--render-text
+                                 :follow t :min 60 :max 110 :pane 46 :share 0.5 :below 30 :below-share 0.45))))
+
+(defun emacs-os--insert-text-pane (icon title text)
+  "Insert the start of TEXT below ICON and TITLE, or say that there is none."
+  (if (or (null text) (string-blank-p text))
+      (emacs-os-ui-insert-empty icon title "Select an item to see all of it here.")
+    (emacs-os-ui-insert-header icon title (format "%d characters" (length text)))
+    (emacs-os-ui-insert-prose (substring text 0 (min 20000 (length text))))))
+
+(defun emacs-os-recovery--render-text ()
+  "Fill the pane with the current unsaved text."
+  (let ((draft (emacs-os-ui-followed)))
+    (emacs-os--insert-text-pane 'file (or (and (consp draft) (alist-get 'title draft)) "Unsaved text")
+                                  (and (consp draft) (alist-get 'content draft)))))
 
 (defun emacs-os-recovery--render ()
   "Fill the list of unsaved texts."
@@ -333,7 +363,8 @@
 (defun emacs-os-calc-open ()
   "Show the calculator."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Calculator*" #'emacs-os-calc--render :keymap emacs-os-calc-mode-map :max-width 100))
+  (emacs-os-ui-show "*Emacs OS Calculator*" #'emacs-os-calc--render :keymap emacs-os-calc-mode-map
+                    :companion '("*Emacs OS Units*" emacs-os-calc--render-examples :min 50 :max 90 :pane 44 :pane-max 90 :share 0.55)))
 
 (defun emacs-os-calc--render ()
   "Fill the calculator."
@@ -344,11 +375,9 @@
         (emacs-os-ui-pill "Clear" nil (lambda () (setq emacs-os-calc--history nil) (emacs-os-ui-refresh)))))
   (insert "\n")
   (if (null emacs-os-calc--history)
-      (progn
-        (emacs-os-ui-insert-heading "Examples")
-        (dolist (example '("1,250 / 2" "sqrt(144) + 2^3" "100 C to F" "12.5 A/dm2 to mA/cm2" "0.4 um to uin"))
-          (emacs-os-ui-insert-row `((,example :flex 1 :icon (calc muted "·")))
-                                  :id example :action (lambda () (emacs-os-calc-eval example)))))
+      (if (emacs-os-ui-companion-p)
+          (emacs-os-ui-insert-note "Results are listed here. Choose one to copy it.")
+        (emacs-os-calc--render-examples))
     (dolist (h emacs-os-calc--history)
       (pcase-let ((`(,expression ,result ,note ,failed) h))
         (emacs-os-ui-insert-row
@@ -358,6 +387,16 @@
          :action (lambda ()
                    (unless failed (kill-new result) (message "Copied %s." result))))
         (when note (emacs-os-ui-insert-note note))))))
+
+(defun emacs-os-calc--render-examples ()
+  "Insert examples to try."
+  (pcase-dolist (`(,title . ,examples)
+                 '(("Calculate" "1,250 / 2" "sqrt(144) + 2^3")
+                   ("Convert units" "100 C to F" "12.5 A/dm2 to mA/cm2" "0.4 um to uin")))
+    (emacs-os-ui-insert-heading title)
+    (dolist (example examples)
+      (emacs-os-ui-insert-row `((,example :flex 1 :icon (calc muted "·")))
+                              :id example :action (lambda () (emacs-os-calc-eval example))))))
 
 (defun emacs-os-calc-type ()
   "Start a calculation with the key that was typed."
@@ -547,7 +586,9 @@
   (unless (derived-mode-p 'emacs-os-view-mode)
     (setq emacs-os-clipboard--origin (and (not buffer-read-only) (current-buffer))))
   (emacs-os-clipboard-capture)
-  (emacs-os-ui-show "*Emacs OS Clipboard*" #'emacs-os-clipboard--render :max-width 130))
+  (emacs-os-ui-show "*Emacs OS Clipboard*" #'emacs-os-clipboard--render
+                    :companion '("*Emacs OS Copied Text*" emacs-os-clipboard--render-text
+                                 :follow t :min 60 :max 110 :pane 46 :share 0.5 :below 30 :below-share 0.45)))
 
 (defun emacs-os-clipboard--use (text)
   "Copy TEXT and paste it where the user came from."
@@ -557,6 +598,11 @@
     (emacs-os-ui-visit emacs-os-clipboard--origin)
     (barf-if-buffer-read-only)
     (insert text)))
+
+(defun emacs-os-clipboard--render-text ()
+  "Fill the pane with the current copied text."
+  (let ((entry (emacs-os-ui-followed)))
+    (emacs-os--insert-text-pane 'clipboard "Copied text" (and (consp entry) (alist-get 'text entry)))))
 
 (defun emacs-os-clipboard--render ()
   "Fill the clipboard history."
@@ -587,7 +633,8 @@
 (defun emacs-os-taskman-open ()
   "Show what is running and what is open."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Task Manager*" #'emacs-os-taskman--render :max-width 130))
+  (emacs-os-ui-show "*Emacs OS Task Manager*" #'emacs-os-taskman--render
+                    :companion '("*Emacs OS Open Files*" emacs-os-taskman--insert-files :min 60 :max 100 :pane 50 :share 0.5)))
 
 (defun emacs-os-taskman--render ()
   "Fill the Task Manager."
@@ -608,16 +655,20 @@
         (emacs-os-ui-insert-row `((,(or (alist-get 'title w) (alist-get 'url w)) :flex 1 :icon (web accent "·")))
                                 :id id :data w
                                 :controls (list (emacs-os-ui-link "Close" (lambda () (emacs-os-rpc "webview.close" `((id . ,id))) (emacs-os-ui-refresh)))))))
-    (emacs-os-ui-insert-heading "Open files")
-    (let ((files (seq-filter #'buffer-file-name (buffer-list))))
-      (unless files (emacs-os-ui-insert-note "None."))
-      (dolist (b files)
-        (emacs-os-ui-insert-row
-         `((,(buffer-name b) :flex 1 :icon (file muted "·"))
-           (,(if (buffer-modified-p b) "not saved" "") :width 10 :face emacs-os-warning-face)
-           (,(emacs-os-files--human-size (buffer-size b)) :width 9 :align right :from 50 :face emacs-os-muted-face))
-         :id (buffer-name b) :data b :action (lambda () (emacs-os-ui-visit b))
-         :controls (list (emacs-os-ui-link "Close" (lambda () (kill-buffer b) (emacs-os-ui-refresh)))))))))
+    (unless (emacs-os-ui-companion-p) (emacs-os-taskman--insert-files))))
+
+(defun emacs-os-taskman--insert-files ()
+  "Insert the open files."
+  (emacs-os-ui-insert-heading "Open files")
+  (let ((files (seq-filter #'buffer-file-name (buffer-list))) (view (current-buffer)))
+    (unless files (emacs-os-ui-insert-note "None."))
+    (dolist (b files)
+      (emacs-os-ui-insert-row
+       `((,(buffer-name b) :flex 1 :icon (file muted "·"))
+         (,(if (buffer-modified-p b) "not saved" "") :width 10 :face emacs-os-warning-face)
+         (,(emacs-os-files--human-size (buffer-size b)) :width 9 :align right :from 50 :face emacs-os-muted-face))
+       :id (buffer-name b) :data b :action (lambda () (emacs-os-ui-visit b))
+       :controls (list (emacs-os-ui-link "Close" (lambda () (kill-buffer b) (emacs-os-ui-render view))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; App Catalog
@@ -626,7 +677,9 @@
 (defun emacs-os-store-open ()
   "Show the free terminal programs that can be added."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS App Catalog*" #'emacs-os-store--render :max-width 130))
+  (emacs-os-ui-show "*Emacs OS App Catalog*" #'emacs-os-store--render
+                    :companion '("*Emacs OS Program*" emacs-os-store--render-program
+                                 :follow t :min 76 :max 120 :pane 44 :pane-max 90 :share 0.6 :below 30 :below-share 0.5)))
 
 (defun emacs-os-store--render ()
   "Fill the App Catalog."
@@ -655,6 +708,18 @@
     (insert "\n")
     (emacs-os-ui-insert-note "Downloads are checked against the SHA-256 sum that GitHub publishes for them, and kept in the data folder of Emacs OS.")))
 
+(defun emacs-os-store--render-program ()
+  "Fill the pane with the current program."
+  (let ((app (emacs-os-ui-followed)))
+    (if (not (consp app))
+        (emacs-os-ui-insert-empty 'apps "Program" "Select a program to read about it.")
+      (emacs-os-ui-insert-header 'apps (alist-get 'name app) (alist-get 'category app))
+      (emacs-os-ui-insert-prose (or (alist-get 'description app) ""))
+      (insert "\n")
+      (emacs-os-ui-insert-fields
+       `(("License" . ,(or (alist-get 'license app) "")) ("Website" . ,(or (alist-get 'homepage app) ""))
+         ("Installed" . ,(if (alist-get 'path app) "yes, type its name in Terminal" "no")))))))
+
 (defun emacs-os-store--install (id name home view)
   "Install program ID called NAME from HOME and update VIEW."
   (when (yes-or-no-p (format "Download %s from its GitHub releases and install it (%s)? " name home))
@@ -674,7 +739,19 @@
 (defun emacs-os-diagnostics-open ()
   "Show recent events and problems."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Diagnostics*" #'emacs-os-diagnostics--render))
+  (emacs-os-ui-show "*Emacs OS Diagnostics*" #'emacs-os-diagnostics--render
+                    :companion '("*Emacs OS Event Details*" emacs-os-diagnostics--render-event
+                                 :follow t :min 80 :max 150 :pane 46 :share 0.62 :below 30 :below-share 0.6)))
+
+(defun emacs-os-diagnostics--render-event ()
+  "Fill the pane with the current event."
+  (let ((e (emacs-os-ui-followed)))
+    (if (not (consp e))
+        (emacs-os-ui-insert-empty 'activity "Event" "Select an event to see all of it here.")
+      (emacs-os-ui-insert-header 'activity "Event" (emacs-os-ui-when (alist-get 'timestamp e) t))
+      (emacs-os-ui-insert-fields `(("Kind" . ,(or (alist-get 'level e) "info")) ("From" . ,(or (alist-get 'source e) ""))))
+      (insert "\n")
+      (emacs-os-ui-insert-prose (or (alist-get 'message e) "")))))
 
 (defun emacs-os-diagnostics--render ()
   "Fill the list of events."
@@ -710,13 +787,12 @@
 (defun emacs-os-settings-open ()
   "Show the settings."
   (interactive)
-  (emacs-os-ui-show "*Emacs OS Settings*" #'emacs-os-settings--render :max-width 120))
+  (emacs-os-ui-show "*Emacs OS Settings*" #'emacs-os-settings--render
+                    :companion '("*Emacs OS About*" emacs-os-settings--render-about :min 62 :max 100 :pane 54 :pane-max 100 :share 0.52)))
 
 (defun emacs-os-settings--render ()
   "Fill the settings."
-  (let* ((status (emacs-os-rpc "session.status"))
-         (policy (emacs-os-rpc "system.policy.get"))
-         (then (lambda (f) (lambda () (funcall f) (emacs-os-ui-render "*Emacs OS Settings*")))))
+  (let ((then (lambda (f) (lambda () (funcall f) (emacs-os-ui-render "*Emacs OS Settings*")))))
     (emacs-os-ui-insert-header 'settings "Settings")
     (emacs-os-ui-insert-heading "Appearance")
     (insert "\n")
@@ -748,6 +824,11 @@
                               (funcall then #'emacs-os-toggle-focus-assist))
     (insert "\n")
     (emacs-os-ui-insert-pills (emacs-os-ui-pill "Place for the weather" 'weather #'emacs-os-weather-set-place))
+    (unless (emacs-os-ui-companion-p) (emacs-os-settings--render-about))))
+
+(defun emacs-os-settings--render-about ()
+  "Insert the settings about security, and what this is."
+  (let ((status (emacs-os-rpc "session.status")) (policy (emacs-os-rpc "system.policy.get")))
     (emacs-os-ui-insert-heading "Security")
     (insert "\n")
     (emacs-os-ui-insert-pills
@@ -801,7 +882,8 @@
                      (lambda (result)
                        (setq emacs-os-update--found result)
                        (if (get-buffer-window "*Emacs OS Settings*")
-                           (emacs-os-ui-render "*Emacs OS Settings*")
+                           (dolist (name '("*Emacs OS Settings*" "*Emacs OS About*"))
+                             (when (get-buffer-window name) (emacs-os-ui-render name)))
                          (message "Latest version: %s" (alist-get 'latest_version result))))))
 
 (defun emacs-os-update--asset ()

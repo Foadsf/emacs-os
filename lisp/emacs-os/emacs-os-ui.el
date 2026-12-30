@@ -58,11 +58,34 @@
   "Logical pixels in a unit.")
 
 (defun emacs-os-ui-window-width (&optional window)
-  "Return the width of WINDOW in units."
+  "Return the width of WINDOW in units, of which a line can fill all but one."
   (let ((w (or window (emacs-os-ui--window) (selected-window))))
     (if (display-graphic-p (window-frame w))
-        (floor (/ (window-body-width w t) (emacs-os-ui-factor) emacs-os-ui--unit))
+        (1+ (floor (/ (emacs-os-ui-window-pixels w) (emacs-os-ui-factor) emacs-os-ui--unit)))
       (window-body-width w))))
+
+(defun emacs-os-ui-window-pixels (window)
+  "Return how many pixels a line in WINDOW can fill before it wraps.
+Without fringes, Emacs keeps a character free for its continuation mark."
+  (- (window-body-width window t) (frame-char-width (window-frame window)) 1))
+
+(defconst emacs-os-ui--line 21.0
+  "Logical pixels in a line of a view.")
+
+(defun emacs-os-ui-window-height (&optional window)
+  "Return the height of WINDOW in lines of a view."
+  (let ((w (or window (emacs-os-ui--window) (selected-window))))
+    (if (display-graphic-p (window-frame w))
+        (floor (/ (window-body-height w t) (emacs-os-ui-factor) emacs-os-ui--line))
+      (window-body-height w))))
+
+(defun emacs-os-ui-lines-left ()
+  "Return how many lines of the window are free below point, the end of the view."
+  (let ((w (or (emacs-os-ui--window) (selected-window))))
+    (- (emacs-os-ui-window-height w)
+       (if (display-graphic-p (window-frame w))
+           (ceiling (/ (cdr (window-text-pixel-size w (point-min) (point) nil 100000)) (emacs-os-ui-factor) emacs-os-ui--line))
+         (count-screen-lines (point-min) (point) nil w)))))
 
 (defun emacs-os-ui--frame-width ()
   "Return the width of the frame in units."
@@ -145,12 +168,14 @@ SIZE is the font size in logical pixels; BOLD means semi-bold."
     (or (gethash key emacs-os-ui--cache)
         (emacs-os-ui--remember
          key
-         (let ((zoom (/ (emacs-os-zoom-percent) 100.0)))
-           (/ (string-pixel-width
-               (propertize text 'face `(:family ,(emacs-os-ui-font)
-                                        :height ,(round (* size 7.5 zoom))
-                                        :weight ,(if bold 'semi-bold 'normal))))
-              (emacs-os-ui-factor)))))))
+         (let* ((face `(:family ,(emacs-os-ui-font)
+                        :height ,(round (* size 7.5 (/ (emacs-os-zoom-percent) 100.0)))
+                        :weight ,(if bold 'semi-bold 'normal)))
+                ;; The size that Emacs chose for this face is a whole number of
+                ;; pixels, and about 5% less than that of the image.
+                (font (font-at 0 nil (propertize "x" 'face face))))
+           (/ (* (string-pixel-width (propertize text 'face face)) size)
+              (float (aref (font-info font) 2))))))))
 
 (defun emacs-os-ui--fit-text (text width size &optional bold)
   "Shorten TEXT to WIDTH logical pixels in font SIZE, BOLD or not."
@@ -238,10 +263,15 @@ COLOR defaults to the muted one, SIZE to 16 logical pixels."
 (defvar-local emacs-os-view-max-width nil
   "Widest useful text width in units; a wider window centers the text.")
 (defvar-local emacs-os-view-companion nil
-  "Companion pane: a list (NAME RENDER SHARE MIN-WIDTH).
-SHARE is the part of the width the main view keeps; MIN-WIDTH is the
-total width in units from which there is room for both.")
-(defvar-local emacs-os-view--rendered-width nil)
+  "Companion pane: a list (NAME RENDER . OPTIONS), or nil.
+See `emacs-os-ui-place-pane' for OPTIONS, a plist.  With `:follow' in it
+the companion is about the current item of the view.")
+(defvar-local emacs-os-view-tall nil
+  "Non-nil if this view also depends on the height of its window.")
+(defvar-local emacs-os-view--rendered-size nil
+  "What `emacs-os-ui--size' returned when this view was filled.")
+(defvar-local emacs-os-view--followed nil
+  "Item that the companion of this view shows.")
 (defvar-local emacs-os-view--background nil)
 (defvar-local emacs-os-view--fresh t
   "Non-nil until the view has been filled once.")
@@ -277,7 +307,9 @@ total width in units from which there is room for both.")
               line-spacing (if (display-graphic-p) 0.18 nil)
               buffer-undo-list t
               left-margin-width 2
-              right-margin-width 2)
+              right-margin-width 2
+              ;; A margin would scroll a list that just fits.
+              scroll-margin 0)
   (buffer-face-set 'variable-pitch)
   (add-hook 'post-command-hook #'emacs-os-ui--show-focus nil t))
 
@@ -300,7 +332,29 @@ total width in units from which there is room for both.")
   (setq cursor-type (and (button-at (point))
                          (not (get-text-property (line-beginning-position) 'emacs-os-item))
                          (not (mouse-event-p last-command-event))
-                         (if (display-graphic-p) 'hollow t))))
+                         (if (display-graphic-p) 'hollow t)))
+  (emacs-os-ui--follow-item))
+
+(defvar emacs-os-ui--follow-timer nil)
+
+(defun emacs-os-ui--follow-item ()
+  "Show the current item in the companion, soon, if it follows this view."
+  (when (plist-get (cddr emacs-os-view-companion) :follow)
+    (let ((item (emacs-os-ui-item)) (name (car emacs-os-view-companion)))
+      (when (and item (emacs-os-ui-companion-p) (not (equal item emacs-os-view--followed)))
+        (setq emacs-os-view--followed item)
+        (when emacs-os-ui--follow-timer (cancel-timer emacs-os-ui--follow-timer))
+        (setq emacs-os-ui--follow-timer
+              (run-with-timer 0.12 nil
+                              (lambda ()
+                                (setq emacs-os-ui--follow-timer nil)
+                                (when (get-buffer-window name) (emacs-os-ui-render name)))))))))
+
+(defun emacs-os-ui-followed ()
+  "Return the current item of the view that this buffer is the companion of."
+  (when-let* ((window (window-parameter (emacs-os-ui--window) 'emacs-os-companion)))
+    (with-current-buffer (window-buffer window)
+      (setq emacs-os-view--followed (emacs-os-ui-item)))))
 
 (defun emacs-os-ui-nothing-to-replace ()
   "Say that this view has no text to change."
@@ -364,7 +418,8 @@ total width in units from which there is room for both.")
   (goto-char (point-min))
   (while (and (not (emacs-os-ui--item-p (point))) (zerop (forward-line 1)) (not (eobp))))
   (if (emacs-os-ui--item-p (point))
-      (emacs-os-ui--mark-item)
+      (progn (emacs-os-ui--mark-item)
+             (emacs-os-ui--follow-item))
     (goto-char (point-min))))
 
 (defun emacs-os-ui--set-background (key)
@@ -375,21 +430,22 @@ total width in units from which there is room for both.")
         (and key (face-remap-add-relative 'default :background (emacs-os-color key)))))
 
 (defun emacs-os-ui--set-margins (window)
-  "Center the text of the current view in WINDOW."
+  "Center the text of the current view in WINDOW.
+Text in a companion begins at its left edge, beside or below the view."
   (let* ((char (if (display-graphic-p) (frame-char-width) 1))
          (total (+ (window-body-width window t)
                    (* char (+ (or (car (window-margins window)) 0)
                               (or (cdr (window-margins window)) 0)))))
          (narrow (< (/ total (float char)) 60))
-         (margin (if narrow 1 2))
-         (max-px (and emacs-os-view-max-width
-                      (if (display-graphic-p)
-                          (emacs-os-ui-px (* emacs-os-view-max-width emacs-os-ui--unit))
-                        emacs-os-view-max-width))))
+         (margin (if narrow 1 2)) (right margin)
+         (pane (window-parameter window 'emacs-os-companion))
+         (most (if pane 110 emacs-os-view-max-width))
+         (max-px (and most (if (display-graphic-p) (emacs-os-ui-px (* most emacs-os-ui--unit)) most))))
     (when (and max-px (> (- total (* 2 margin char)) max-px))
-      (setq margin (/ (- total max-px) 2 char)))
-    (setq left-margin-width margin right-margin-width margin)
-    (set-window-margins window margin margin)))
+      (setq right (/ (- total max-px) (if pane 1 2) char))
+      (if pane (setq right (- right margin)) (setq margin right)))
+    (setq left-margin-width margin right-margin-width right)
+    (set-window-margins window margin right)))
 
 (defun emacs-os-ui--place (window)
   "Return what `emacs-os-ui--restore-place' needs for WINDOW."
@@ -418,6 +474,11 @@ total width in units from which there is room for both.")
           (forward-line (1- line))))
       (set-window-point window (min (line-end-position) (+ (point) column))))))
 
+(defun emacs-os-ui--size (window)
+  "Return the size of WINDOW as far as its view depends on it."
+  (cons (window-body-width window t)
+        (and (buffer-local-value 'emacs-os-view-tall (window-buffer window)) (window-body-height window t))))
+
 (defun emacs-os-ui-render (&optional buffer)
   "Fill the view in BUFFER (default: the current one) again."
   (when-let* ((buf (get-buffer (or buffer (current-buffer)))))
@@ -431,7 +492,7 @@ total width in units from which there is room for both.")
                (current (and emacs-os-view--current (overlay-buffer emacs-os-view--current)
                              (get-text-property (overlay-start emacs-os-view--current) 'emacs-os-id))))
           (dolist (w windows) (emacs-os-ui--set-margins w))
-          (setq emacs-os-view--rendered-width (window-body-width window t))
+          (setq emacs-os-view--rendered-size (emacs-os-ui--size window))
           (setq line-spacing (if (display-graphic-p) 0.18 nil))
           ;; The hooks of a form fail when its fields are gone.
           (let ((inhibit-modification-hooks t))
@@ -505,6 +566,7 @@ total width in units from which there is room for both.")
   "Remove the companion pane of WINDOW."
   (when-let* ((companion (emacs-os-ui--companion-window window)))
     (ignore-errors (delete-window companion)))
+  (set-window-parameter window 'emacs-os-companion-room nil)
   (set-window-parameter window 'emacs-os-companion-window nil))
 
 (defun emacs-os-ui--setup-view (name render background)
@@ -517,42 +579,121 @@ total width in units from which there is room for both.")
       (setq emacs-os-view-render-function render))
     buf))
 
-(defun emacs-os-ui--sync-companion (window)
-  "Open or close the companion pane of WINDOW, according to its width."
-  (let* ((spec (buffer-local-value 'emacs-os-view-companion (window-buffer window)))
-         (companion (emacs-os-ui--companion-window window)))
-    (pcase spec
-      ('nil (emacs-os-ui--close-companion window))
-      (`(,name ,render ,share ,min-width)
-       (let* ((total (+ (emacs-os-ui-window-width window)
-                        (if companion (emacs-os-ui-window-width companion) 0)))
-              (buf nil))
-         (cond
-          ((< total min-width)
-           (emacs-os-ui--close-companion window))
-          (t
-           (setq buf (emacs-os-ui--setup-view name render 'bg-alt))
-           (unless companion
-             (setq companion
-                   (let ((window-combination-resize nil) (ignore-window-parameters t))
-                     (split-window window (round (* (window-total-width window) share)) 'right)))
-             (set-window-parameter window 'emacs-os-companion-window companion)
-             (set-window-parameter companion 'emacs-os-companion window))
-           (set-window-dedicated-p companion nil)
-           (set-window-buffer companion buf)
-           (set-window-dedicated-p companion 'side))))))))
+(defun emacs-os-ui-place-pane (options width height)
+  "Return where a companion pane with OPTIONS goes in WIDTH units and HEIGHT lines.
+The value is nil if there is no room for it, or a cons of `right' or
+`below' and the part of the space that the main view keeps.
 
-(cl-defun emacs-os-ui-show (name render &key keymap companion max-width)
+In the plist OPTIONS, `:min' and `:max' are the least and the widest useful
+width of the main view, `:pane' and `:pane-max' those of the companion, and
+`:share' is the part of the width that the main view has in between.  From
+the height `:below' on, the companion goes below a view that is narrow, or
+taller than wide; the main view then keeps `:below-share'.  Without `:below'
+the view shows it as part of its own text."
+  (let* ((least (or (plist-get options :min) 56)) (most (or (plist-get options :max) 130))
+         (pane (or (plist-get options :pane) 44)) (pane-most (or (plist-get options :pane-max) 110))
+         (below (plist-get options :below))
+         ;; A line is three units high, or two columns of a terminal.
+         (tall (> (* height (if (display-graphic-p) 3 2)) (* 1.1 width)))
+         (beside (>= width (+ least pane))))
+    (cond
+     ((and below (>= height below) (or tall (not beside)))
+      (cons 'below (or (plist-get options :below-share) 0.5)))
+     (beside
+      (let* ((main (max least (min most (- width pane) (* width (or (plist-get options :share) 0.5)))))
+             (spare (- width main pane-most)))
+        ;; More than the pane can use: the main view first, then both alike.
+        (when (> spare 0)
+          (let ((more (min spare (max 0 (- most main)))))
+            (setq main (+ main more (/ (- spare more) 2.0)))))
+        (cons 'right (/ main (float width))))))))
+
+(defun emacs-os-ui--room (window)
+  "Return the width in units and the height in lines of WINDOW with its companion."
+  (let* ((companion (emacs-os-ui--companion-window window))
+         (side (and companion (window-parameter companion 'emacs-os-companion-side)))
+         (graphic (display-graphic-p (window-frame window)))
+         (unit (if graphic (* (emacs-os-ui-factor) emacs-os-ui--unit) 1))
+         (line (if graphic (* (emacs-os-ui-factor) emacs-os-ui--line) 1)))
+    ;; Without the margins and the border, and without the status line.
+    (cons (- (floor (/ (+ (window-pixel-width window) (if (eq side 'right) (window-pixel-width companion) 0)) unit)) 5)
+          (- (floor (/ (+ (window-pixel-height window) (if (eq side 'below) (window-pixel-height companion) 0)) line)) 1))))
+
+(defun emacs-os-ui-pane-fits-p (options)
+  "Return non-nil if the main window has room for a companion with OPTIONS."
+  (let ((room (emacs-os-ui--room (emacs-os-ui-main-window))))
+    (emacs-os-ui-place-pane options (car room) (cdr room))))
+
+(defun emacs-os-ui--resize-main (window size horizontal)
+  "Give WINDOW a SIZE in pixels, HORIZONTAL or not, at the cost of its companion."
+  (let ((delta (- size (if horizontal (window-pixel-width window) (window-pixel-height window)))))
+    (unless (zerop delta)
+      (let ((window-combination-resize nil))
+        (ignore-errors (window-resize window delta horizontal t t))))))
+
+(defun emacs-os-ui--sync-companion (window)
+  "Open, move or close the companion pane of WINDOW, according to its size.
+A size that the user gave the panes stays until the room for them changes."
+  (let* ((spec (buffer-local-value 'emacs-os-view-companion (window-buffer window)))
+         (room (emacs-os-ui--room window))
+         (key (list (window-buffer window) (car spec) room))
+         (place (and spec (emacs-os-ui-place-pane (cddr spec) (car room) (cdr room))))
+         (side (car place)) (horizontal (eq side 'right))
+         (companion (emacs-os-ui--companion-window window)))
+    (when (and companion (not (eq side (window-parameter companion 'emacs-os-companion-side))))
+      (emacs-os-ui--close-companion window)
+      (setq companion nil))
+    (when place
+      (let ((buf (emacs-os-ui--setup-view (nth 0 spec) (nth 1 spec) 'bg-alt))
+            (old (and companion (window-parameter window 'emacs-os-companion-room))))
+        (with-current-buffer buf (setq emacs-os-view-tall t))
+        (unless companion
+          (setq companion (let ((window-combination-resize nil) (ignore-window-parameters t))
+                            (split-window window nil side)))
+          (set-window-parameter window 'emacs-os-companion-window companion)
+          (set-window-parameter companion 'emacs-os-companion window)
+          (set-window-parameter companion 'emacs-os-companion-side side))
+        (unless (equal key old)
+          (emacs-os-ui--resize-main
+           window
+           (round (* (cdr place) (if horizontal (+ (window-pixel-width window) (window-pixel-width companion))
+                                   (+ (window-pixel-height window) (window-pixel-height companion)))))
+           horizontal)
+          (set-window-parameter window 'emacs-os-companion-fit (not horizontal)))
+        (unless (eq (window-buffer companion) buf)
+          (set-window-dedicated-p companion nil)
+          (set-window-buffer companion buf))
+        (set-window-dedicated-p companion 'side)))
+    (set-window-parameter window 'emacs-os-companion-room key)))
+
+(defun emacs-os-ui--fit-main (window)
+  "Make WINDOW as high as its view, with the rest for the companion below it."
+  (when (window-parameter window 'emacs-os-companion-fit)
+    (set-window-parameter window 'emacs-os-companion-fit nil)
+    (when-let* ((companion (emacs-os-ui--companion-window window))
+                ((not (buffer-local-value 'emacs-os-view-tall (window-buffer window)))))
+      (let* ((total (+ (window-pixel-height window) (window-pixel-height companion)))
+             (line (if (display-graphic-p) (emacs-os-ui-px emacs-os-ui--line) 1))
+             (text (+ (cdr (window-text-pixel-size window nil nil nil 100000)) (* 2 line))))
+        ;; A list for which there is room is not cut either.
+        (when (or (< text (window-pixel-height window)) (<= text (* 0.68 total)))
+          (emacs-os-ui--resize-main window (max text (round (* 0.33 total))) nil)
+          ;; All of it is visible now, also if it was scrolled before.
+          (set-window-start window (with-current-buffer (window-buffer window) (point-min)) t))))))
+
+(cl-defun emacs-os-ui-show (name render &key keymap companion max-width tall)
   "Show the view in buffer NAME, which RENDER fills, in the main window.
-KEYMAP has keys of its own.  See `emacs-os-view-companion' for COMPANION
-and `emacs-os-view-max-width' for MAX-WIDTH.  Return the buffer."
+KEYMAP has keys of its own.  See `emacs-os-view-companion' for COMPANION,
+`emacs-os-view-max-width' for MAX-WIDTH and `emacs-os-view-tall' for TALL.
+Return the buffer."
   (let* ((window (emacs-os-ui-main-window))
          (buf (emacs-os-ui--setup-view name render nil))
          (other (and (not (eq (window-buffer window) buf)) (window-buffer window))))
     (select-window window)
     (with-current-buffer buf
       (setq emacs-os-view-companion companion
-            emacs-os-view-max-width max-width)
+            emacs-os-view-max-width max-width
+            emacs-os-view-tall tall)
       (when keymap
         (unless (keymap-parent keymap)
           (set-keymap-parent keymap emacs-os-view-mode-map))
@@ -561,7 +702,11 @@ and `emacs-os-view-max-width' for MAX-WIDTH.  Return the buffer."
       (emacs-os-ui--close-companion window))
     (switch-to-buffer buf nil t)
     (emacs-os-ui--sync-companion window)
-    (with-current-buffer buf (emacs-os-ui-render))
+    (with-current-buffer buf
+      (emacs-os-ui-render)
+      (when (and (plist-get (cddr companion) :follow) (not (emacs-os-ui-item)))
+        (emacs-os-ui-first-item)))
+    (emacs-os-ui--fit-main window)
     (when-let* ((c (emacs-os-ui--companion-window window)))
       (emacs-os-ui-render (window-buffer c)))
     (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh))
@@ -634,25 +779,40 @@ takes the main window instead.  See `emacs-os-ui-show' for KEYMAP."
 
 (defvar emacs-os-ui--resize-timer nil)
 
-(defun emacs-os-ui--resized (_frame)
+(defun emacs-os-ui--resized (&optional _frame)
   "Schedule drawing the views that have a new width."
   (unless emacs-os-ui--resize-timer
     (setq emacs-os-ui--resize-timer
           (run-with-timer 0.12 nil #'emacs-os-ui--follow-size))))
 
 (defun emacs-os-ui--follow-size ()
-  "Draw all views again whose window has another width now."
+  "Draw all views again whose window has another width now.
+Behind a prompt no window is opened or closed, since the prompt brings
+back the windows that it found.  That follows when it ends."
   (setq emacs-os-ui--resize-timer nil)
-  (unless (active-minibuffer-window)
-    (when (fboundp 'emacs-os-sidebar-sync-width) (emacs-os-sidebar-sync-width))
-    (dolist (w (window-list nil 'nomini))
+  (force-mode-line-update t)
+  (let ((prompt (active-minibuffer-window)))
+    (if prompt
+        (add-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+      (remove-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+      (when (fboundp 'emacs-os-sidebar-sync-width) (emacs-os-sidebar-sync-width)))
+    (unless prompt
+      (dolist (w (window-list nil 'nomini))
+        (when (and (window-live-p w)
+                   (not (window-parameter w 'window-side)) (not (window-parameter w 'emacs-os-companion))
+                   (with-current-buffer (window-buffer w) (derived-mode-p 'emacs-os-view-mode)))
+          (emacs-os-ui--sync-companion w))))
+    ;; The rail and the main views first: a companion can depend on them.
+    (dolist (w (seq-sort-by (lambda (w) (if (window-parameter w 'emacs-os-companion) 1 0)) #'< (window-list nil 'nomini)))
       (when (window-live-p w)
         (with-current-buffer (window-buffer w)
           (when (and (derived-mode-p 'emacs-os-view-mode)
-                     (not (eql emacs-os-view--rendered-width (window-body-width w t))))
-            (unless (or (window-parameter w 'window-side) (window-parameter w 'emacs-os-companion))
-              (emacs-os-ui--sync-companion w))
-            (emacs-os-ui-render)))))))
+                     ;; A prompt with several lines takes them from the views for a moment.
+                     (if prompt (not (eql (car emacs-os-view--rendered-size) (car (emacs-os-ui--size w))))
+                       (not (equal emacs-os-view--rendered-size (emacs-os-ui--size w)))))
+            (emacs-os-ui-render)
+            (emacs-os-ui--fit-main w)
+            (when prompt (setq emacs-os-view--rendered-size nil))))))))
 
 (declare-function emacs-os-sidebar-sync-width "emacs-os-sidebar")
 
@@ -877,6 +1037,20 @@ CHOICES are strings, or conses of a string and a value."
   (emacs-os-ui-insert-empty 'warning "This did not work" (emacs-os-error-text err)
                             (emacs-os-ui-pill "Try again" nil #'emacs-os-ui-refresh :primary t :key "g")))
 
+(defun emacs-os-ui--pieces (text width)
+  "Return TEXT in pieces of at most WIDTH units if it is a path without a space.
+Such a text does not wrap between its parts by itself."
+  (if (or (string-match-p "[ \n]" text) (not (string-match-p "[/\\\\]" text))
+          (<= (emacs-os-ui-string-width text) width))
+      (list text)
+    (let ((pieces nil) (line ""))
+      (dolist (part (split-string (replace-regexp-in-string "[/\\\\]" "\\&\n" text) "\n" t))
+        (if (or (string-empty-p line) (<= (emacs-os-ui-string-width (concat line part)) width))
+            (setq line (concat line part))
+          (push line pieces)
+          (setq line part)))
+      (nreverse (cons line pieces)))))
+
 (defun emacs-os-ui-insert-fields (fields)
   "Insert FIELDS, an alist of names and values, as two columns."
   (let ((width (min 30 (+ 3 (apply #'max 8 (mapcar (lambda (f) (emacs-os-ui-string-width (format "%s" (car f))))
@@ -885,7 +1059,9 @@ CHOICES are strings, or conses of a string and a value."
       (let ((start (point)))
         (insert (propertize (emacs-os-ui-truncate (format "%s" (car f)) (- width 2)) 'face 'emacs-os-muted-face)
                 (emacs-os-ui--space-to width)
-                (if (stringp (cdr f)) (cdr f) (format "%s" (cdr f)))
+                (string-join (emacs-os-ui--pieces (if (stringp (cdr f)) (cdr f) (format "%s" (cdr f)))
+                                                  (- (emacs-os-ui-window-width) width 2))
+                             (concat "\n" (emacs-os-ui--space-to width)))
                 "\n")
         (put-text-property start (point) 'wrap-prefix (emacs-os-ui--space-to width))))))
 
@@ -1021,12 +1197,22 @@ rows with different controls line up.  CONTINUED means it is a further line of t
              "")
            (format "<line x1='16' y1='48.5' x2='%s' y2='48.5' stroke='%s'/>" (- width 16) border))))
     (dolist (line (plist-get card :lines))
+      (when (and (vectorp line) (< y (- height 6)))
+        (dotimes (i (length line))
+          (let ((cell (aref line i)))
+            (setq parts
+                  (nconc parts
+                         (list (emacs-os-ui--svg-text
+                                (+ 34 (* i 27)) y (or (car-safe cell) cell "") 12
+                                (emacs-os-color (emacs-os-ui--line-color (cdr-safe cell)))
+                                (memq (cdr-safe cell) '(amber accent)) "end"))))))
+        (setq y (+ y 21)))
       (let* ((text (if (consp line) (car line) line))
              (kind (if (consp line) (cdr line) 'normal))
              (hero (eq kind 'hero))
              (size (if hero 21 12.5)))
         (when hero (setq y (+ y 6)))
-        (when (< y (- height 8))
+        (when (and (not (vectorp line)) (< y (- height 6)))
           (setq parts
                 (nconc parts
                        (list (emacs-os-ui--svg-text
@@ -1035,8 +1221,8 @@ rows with different controls line up.  CONTINUED means it is a further line of t
           (setq y (+ y (if hero 25 21))))))
     (emacs-os-ui-svg width height (apply #'concat parts))))
 
-(defun emacs-os-ui--card-text (card width)
-  "Return CARD as lines of WIDTH columns for a terminal."
+(defun emacs-os-ui--card-text (card width count)
+  "Return CARD as lines of WIDTH columns, COUNT of them with text, for a terminal."
   (let* ((border (lambda (s) (propertize s 'face 'emacs-os-card-border-face)))
          (badge (if (plist-get card :badge) (format " %s " (plist-get card :badge)) ""))
          (title (emacs-os-ui-truncate (plist-get card :title) (- width 8 (string-width badge))))
@@ -1046,60 +1232,120 @@ rows with different controls line up.  CONTINUED means it is a further line of t
                (propertize badge 'face 'emacs-os-muted-face)
                (funcall border "─╮"))
       ,@(mapcar (lambda (line)
-                  (let* ((text (if (consp line) (car line) (or line "")))
-                         (kind (if (consp line) (cdr line) 'normal))
-                         (text (emacs-os-ui-truncate text inner)))
+                  (let* ((show (lambda (text kind)
+                                 (propertize text 'face `(:foreground ,(emacs-os-color (emacs-os-ui--line-color kind))
+                                                          :weight ,(if (memq kind '(hero amber)) 'bold 'normal)))))
+                         (text (cond ((vectorp line)
+                                      (mapconcat (lambda (cell) (funcall show (format "%3s" (or (car-safe cell) cell "")) (cdr-safe cell)))
+                                                 line ""))
+                                     ((consp line) (funcall show (emacs-os-ui-truncate (car line) inner) (cdr line)))
+                                     (t (funcall show (emacs-os-ui-truncate (or line "") inner) 'normal)))))
                     (concat (funcall border "│ ")
-                            (propertize text 'face `(:foreground ,(emacs-os-color (emacs-os-ui--line-color kind))
-                                                     :weight ,(if (eq kind 'hero) 'bold 'normal)))
+                            text
                             (make-string (- inner (string-width text)) ?\s)
                             (funcall border " │"))))
-                (let ((lines (seq-take (plist-get card :lines) 5)))
-                  (append lines (make-list (- 5 (length lines)) ""))))
+                (let ((lines (seq-take (plist-get card :lines) count)))
+                  (append lines (make-list (- count (length lines)) ""))))
       ,(funcall border (concat "╰" (make-string (- width 2) ?─) "╯")))))
 
-(defun emacs-os-ui-insert-cards (cards &optional min-width max-columns)
-  "Insert CARDS in as many equal columns as fit.
-A card is a plist: `:title', `:badge', `:icon', `:lines' (strings or
-conses of a string and its kind), `:accent' (a palette key) and `:action'.
-MIN-WIDTH is the smallest width of one in units, MAX-COLUMNS the largest
-number of columns."
+(defun emacs-os-ui--card-frame ()
+  "Return how many lines a card needs for its title, its borders and the gap."
+  (if (display-graphic-p) 4.0 2))
+
+(defun emacs-os-ui--share-lines (wanted lines)
+  "Return how many of LINES each of the rows gets that need WANTED lines.
+None gets less than two.  The lowest one grows first."
+  (let* ((given (make-list (length wanted) 2)) (spare (- lines (* 2 (length wanted)))) (low t))
+    (while (and low (> spare 0))
+      (setq low nil)
+      (dotimes (i (length given))
+        (when (and (< (nth i given) (nth i wanted)) (or (null low) (< (nth i given) (nth low given))))
+          (setq low i)))
+      (when low
+        (cl-incf (nth low given))
+        (cl-decf spare)))
+    given))
+
+(defun emacs-os-ui-card-grid (needs width height)
+  "Return the grid for cards in WIDTH units and HEIGHT lines, (COLUMNS LINES...).
+NEEDS has the number of lines that each card has to show; LINES are the
+lines to show in each row of cards.  The grid is the one that shows most of
+them, fills the space best, and has cards that are neither narrow nor
+stretched."
+  (let* ((count (length needs)) (total (float (max 1 (apply #'+ needs))))
+         (frame (emacs-os-ui--card-frame)) (space (float (max 1 height)))
+         (best nil) (best-score nil))
+    (dolist (columns (number-sequence 1 count))
+      (let ((card (/ (- width (* 2 (1- columns))) (float columns))))
+        ;; No holes in the last row.
+        (when (and (or (= columns 1) (>= card 28)) (zerop (mod count columns)))
+          (let* ((rows (seq-partition needs columns))
+                 (frames (* frame (length rows)))
+                 (lines (emacs-os-ui--share-lines
+                         (mapcar (lambda (row) (min 14 (max 3 (apply #'max row)))) rows)
+                         (floor (- height frames))))
+                 (shown (apply #'+ (cl-mapcar (lambda (row n) (apply #'+ (mapcar (lambda (need) (min need n)) row)))
+                                              rows lines)))
+                 (used (+ frames (apply #'+ lines)))
+                 (score (+ (* 3 (/ shown total))
+                           (min 1 (/ used space))
+                           (* -3 (max 0 (/ (- used height) space)))
+                           (* -0.0167 (max 0 (- card 80)))
+                           (* -0.02 (max 0 (- 36 card))))))
+            (when (or (null best) (> score best-score))
+              (setq best (cons columns lines) best-score score))))))
+    best))
+
+(defun emacs-os-ui-insert-cards (cards)
+  "Insert CARDS in the grid that suits the free space of the window.
+A card is a plist: `:title', `:badge', `:icon', `:lines' (strings, conses
+of a string and its kind, or vectors of such cells for a small table),
+`:accent' (a palette key) and `:action'.  `:more' has further lines, shown
+if all lines of all cards fit with them."
   (let* ((width (1- (emacs-os-ui-window-width)))
-         (gap 2)
-         (columns (max 1 (min (or max-columns 3) (length cards)
-                              (floor (/ (+ width gap) (+ (or min-width 40) (float gap)))))))
+         (gap 2) (height (emacs-os-ui-lines-left))
+         (needs (lambda (cards) (mapcar (lambda (c) (length (plist-get c :lines))) cards)))
+         (full (mapcar (lambda (c) (plist-put (copy-sequence c) :lines (append (plist-get c :lines) (plist-get c :more)))) cards))
+         (grid (emacs-os-ui-card-grid (funcall needs full) width height))
+         (cards (if (and (<= (+ (* (emacs-os-ui--card-frame) (length (cdr grid))) (apply #'+ (cdr grid))) height)
+                         (cl-every (lambda (row lines) (<= (apply #'max row) lines))
+                                   (seq-partition (funcall needs full) (car grid)) (cdr grid)))
+                    full
+                  (setq grid (emacs-os-ui-card-grid (funcall needs cards) width height))
+                  cards))
+         (columns (car grid)) (counts (cdr grid))
          (card-width (/ (- width (* gap (1- columns))) (float columns)))
          (graphic (emacs-os-svg-available-p)))
     (dolist (row (seq-partition cards columns))
-      (if graphic
-          (let ((x 0)
-                (height (if (seq-every-p (lambda (c) (<= (length (plist-get c :lines)) 3)) row) 128 162)))
-            (dolist (card row)
-              (unless (= x 0) (insert (emacs-os-ui--space-to x)))
-              (insert (emacs-os-ui-button
-                       (string-join (cons (plist-get card :title)
-                                          (mapcar (lambda (l) (if (consp l) (car l) (or l "")))
-                                                  (plist-get card :lines)))
-                                    " | ")
-                       (or (plist-get card :action) #'ignore)
-                       'pointer (if (plist-get card :action) 'hand 'arrow)
-                       'display (emacs-os-ui--card-image
-                                 card (floor (* card-width emacs-os-ui--unit)) height)))
-              (setq x (+ x card-width gap)))
-            (insert (propertize "\n" 'line-spacing 0))
-            (emacs-os-ui--insert-gap 14))
-        (let* ((w (floor card-width))
-               (texts (mapcar (lambda (c) (emacs-os-ui--card-text c w)) row)))
-          (dotimes (i (length (car texts)))
-            (let ((first t))
-              (cl-mapc (lambda (card text)
-                         (unless first (insert (make-string gap ?\s)))
-                         (setq first nil)
-                         (insert (if (plist-get card :action)
-                                     (emacs-os-ui-button (nth i text) (plist-get card :action))
-                                   (nth i text))))
-                       row texts))
-            (insert "\n")))))))
+      (let ((count (pop counts)))
+        (if graphic
+            (let ((x 0) (height (+ 66 (* 21 count))))
+              (dolist (card row)
+                (unless (= x 0) (insert (emacs-os-ui--space-to x)))
+                (insert (emacs-os-ui-button
+                         (string-join (cons (plist-get card :title)
+                                            (mapcar (lambda (l) (if (consp l) (car l) (or l "")))
+                                                    (seq-remove #'vectorp (plist-get card :lines))))
+                                      " | ")
+                         (or (plist-get card :action) #'ignore)
+                         'pointer (if (plist-get card :action) 'hand 'arrow)
+                         'display (emacs-os-ui--card-image
+                                   card (floor (* card-width emacs-os-ui--unit)) height)))
+                (setq x (+ x card-width gap)))
+              (insert (propertize "\n" 'line-spacing 0))
+              (when counts (emacs-os-ui--insert-gap 14)))
+          (let* ((w (floor card-width))
+                 (texts (mapcar (lambda (c) (emacs-os-ui--card-text c w count)) row)))
+            (dotimes (i (length (car texts)))
+              (let ((first t))
+                (cl-mapc (lambda (card text)
+                           (unless first (insert (make-string gap ?\s)))
+                           (setq first nil)
+                           (insert (if (plist-get card :action)
+                                       (emacs-os-ui-button (nth i text) (plist-get card :action))
+                                     (nth i text))))
+                         row texts))
+              (insert "\n"))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Waiting

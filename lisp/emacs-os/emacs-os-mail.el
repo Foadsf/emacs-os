@@ -71,7 +71,8 @@
     (setq emacs-os-mail--folder folder emacs-os-mail--query ""))
   (emacs-os-ui-show emacs-os-mail-buffer #'emacs-os-mail-render
                     :keymap emacs-os-mail-mode-map
-                    :companion (list emacs-os-mail-message-buffer #'emacs-os-mail--render-message 0.44 112))
+                    :companion (list emacs-os-mail-message-buffer #'emacs-os-mail--render-message
+                                    :min 48 :max 120 :pane 54 :share 0.42 :below 32 :below-share 0.45))
   (emacs-os-ui-first-item))
 
 (defun emacs-os-mail--refresh ()

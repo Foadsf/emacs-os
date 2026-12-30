@@ -189,6 +189,10 @@ The first choice is to add one from this computer."
     map)
   "Keys of the file explorer.")
 
+(defconst emacs-os-files--companion
+  '("*Emacs OS Inspector*" emacs-os-files--render-inspector :min 72 :max 130 :pane 46 :share 0.62 :below 32 :below-share 0.55)
+  "Preview beside or below the files.")
+
 (defun emacs-os-files-open (&optional folder second)
   "Show FOLDER of the workspace, in the SECOND pane if that is non-nil."
   (interactive)
@@ -201,7 +205,7 @@ The first choice is to add one from this computer."
     (setq buf (emacs-os-ui-show name #'emacs-os-files-render
                                 :keymap emacs-os-files-mode-map
                                 :companion (and (not second) (emacs-os-state-get 'preview t)
-                                                '("*Emacs OS Inspector*" emacs-os-files--render-inspector 0.66 150))))
+                                                emacs-os-files--companion)))
     (with-current-buffer buf
       (add-hook 'post-command-hook #'emacs-os-files--schedule-inspector nil t)
       (add-hook 'context-menu-functions #'emacs-os-files--context-menu nil t)
@@ -367,45 +371,91 @@ The first choice is to add one from this computer."
 
 (defun emacs-os-files--render-inspector ()
   "Fill the preview."
-  (let ((entry emacs-os-files--inspected))
-    (if (not (consp entry))
-        (emacs-os-ui-insert-empty 'file "Preview" "Select a file to see what is in it.")
-      (let* ((rel (alist-get 'rel_path entry)) (name (alist-get 'name entry))
-             (dirp (alist-get 'is_dir entry)) (icon (emacs-os-files--icon-for name dirp))
-             (look (emacs-os-rpc-safe "fs.quicklook" `((rel_path . ,rel))))
-             (tags (alist-get 'tags entry))
-             (image (and (display-graphic-p) (equal (alist-get 'kind look) "image")
-                         (emacs-os--enclave-abs-path rel))))
-        (emacs-os-ui-insert-header (car icon) name
-                                   (concat (if dirp "Folder" (emacs-os-files--human-size (alist-get 'size entry)))
-                                           ", " (emacs-os-ui-when (alist-get 'modified entry) t)))
-        (when tags
-          (insert (propertize (emacs-os-files--tag-string tags) 'face 'emacs-os-success-face) "\n\n"))
-        (emacs-os-ui-insert-pills
-         (emacs-os-ui-pill "Open" nil (lambda ()
-                                        (select-window (emacs-os-ui-main-window))
-                                        (if dirp (emacs-os-files-open rel) (emacs-os-open-enclave-file rel)))
-                           :primary t)
-         (emacs-os-ui-pill "Tag" 'tag (lambda ()
-                                        (emacs-os-tags-tag-file-interactive (list rel))
-                                        (emacs-os-files-refresh)))
-         (unless dirp
-           (emacs-os-ui-pill "Mail" 'mail (lambda () (emacs-os-mail-compose :files (list rel)))))
-         (unless dirp
-           (emacs-os-ui-pill "Details" nil (lambda () (emacs-os-metadata-open rel)))))
-        (insert "\n")
-        (emacs-os-ui-insert-rule)
-        (insert "\n")
-        (cond
-         ((and image (file-readable-p image))
-          (insert-image (create-image image nil nil
-                                      :max-width (max 80 (- (window-body-width (emacs-os-ui--window) t) 20))
-                                      :max-height (/ (window-body-height (emacs-os-ui--window) t) 2)))
-          (insert "\n"))
-         ((alist-get 'preview_lines look)
-          (dolist (line (alist-get 'preview_lines look))
-            (insert (propertize line 'face 'fixed-pitch) "\n")))
-         (t (emacs-os-ui-insert-note "Nothing to preview.")))))))
+  (emacs-os-files-insert-preview emacs-os-files--inspected))
+
+(defun emacs-os-files--insert-look (rel)
+  "Insert a picture or the text of file REL, as large as the window allows."
+  (let* ((look (emacs-os-rpc-safe "fs.quicklook" `((rel_path . ,rel)))) (kind (alist-get 'kind look))
+         (graphic (display-graphic-p)) (window (emacs-os-ui--window))
+         (width (max 80 (- (window-body-width window t) 12)))
+         (height (max 5 (1- (emacs-os-ui-lines-left))))
+         (page (and (equal kind "pdf")
+                    (emacs-os-rpc-safe "pdf.page" `((rel_path . ,rel) (page . 1) (dark_paper . :false)
+                                                    (width_px . ,(if graphic (min width (emacs-os-ui-px 700)) 0))))))
+         (image (cond ((not graphic) nil)
+                      ((equal kind "image") (emacs-os--enclave-abs-path rel))
+                      ((equal (alist-get 'render_kind page) "png") (alist-get 'render_path page))))
+         (pixels (and (not graphic) (equal kind "image") (not (string-suffix-p ".svg" rel t))
+                      (alist-get 'tui_pixels (emacs-os-rpc-safe "pictures.inspect" `((rel_path . ,rel) (tui_cols . ,width) (tui_rows . ,height)))))))
+    (cond
+     ((and image (file-readable-p image))
+      (insert-image (create-image image nil nil :scale 1 :max-width width
+                                  :max-height (max (emacs-os-ui-px 120) (emacs-os-ui-px (* height emacs-os-ui--line)))))
+      (insert "\n"))
+     (pixels (emacs-os-pictures--insert-blocks pixels))
+     ;; Not the lines of the file, which are the source of the PDF.
+     ((equal kind "pdf")
+      (let ((text (string-trim (or (alist-get 'text page) ""))))
+        (if (string-empty-p text) (emacs-os-ui-insert-note "The first page has no text.")
+          (insert text "\n"))))
+     ((alist-get 'preview_lines look)
+      (dolist (line (alist-get 'preview_lines look))
+        (insert (propertize line 'face 'fixed-pitch) "\n")))
+     (t (emacs-os-ui-insert-note "Nothing to preview.")))))
+
+(declare-function emacs-os-pictures--insert-blocks "emacs-os-media")
+
+(defun emacs-os-files--insert-folder (rel)
+  "Insert what is in folder REL, as far as the window has room."
+  (let* ((entries (alist-get 'entries (emacs-os-rpc-safe "fs.list" `((rel_dir . ,rel)))))
+         (count (length entries)) (room (max 5 (- (emacs-os-ui-lines-left) 2)))
+         (shown (if (<= count room) entries (seq-take entries (1- room)))))
+    (if (null entries)
+        (emacs-os-ui-insert-note "This folder is empty.")
+      (dolist (e shown)
+        (let ((dirp (alist-get 'is_dir e)))
+          (emacs-os-ui-insert-row
+           `((,(alist-get 'name e) :flex 1 :icon ,(emacs-os-files--icon-for (alist-get 'name e) dirp))
+             (,(if dirp "" (emacs-os-files--human-size (alist-get 'size e))) :width 9 :align right :face emacs-os-muted-face))
+           :action (lambda ()
+                     (select-window (emacs-os-ui-main-window))
+                     (if dirp (emacs-os-files-open (alist-get 'rel_path e))
+                       (emacs-os-open-enclave-file (alist-get 'rel_path e)))))))
+      (unless (eq shown entries)
+        (emacs-os-ui-insert-note (format "and %d more" (- count (length shown))))))))
+
+(defun emacs-os-files-insert-preview (entry &optional open)
+  "Insert what is known about ENTRY, a file or folder of the workspace.
+OPEN is called with its path to open it."
+  (if (not (consp entry))
+      (emacs-os-ui-insert-empty 'file "Preview" "Select a file to see what is in it.")
+    (let* ((rel (alist-get 'rel_path entry)) (name (alist-get 'name entry))
+           (dirp (alist-get 'is_dir entry)) (icon (emacs-os-files--icon-for name dirp))
+           (tags (alist-get 'tags entry)))
+      (emacs-os-ui-insert-header (car icon) name
+                                 (concat (if dirp "Folder" (emacs-os-files--human-size (alist-get 'size entry)))
+                                         ", " (emacs-os-ui-when (alist-get 'modified entry) t)))
+      (when tags
+        (insert (propertize (emacs-os-files--tag-string tags) 'face 'emacs-os-success-face) "\n\n"))
+      (emacs-os-ui-insert-pills
+       (emacs-os-ui-pill "Open" nil (lambda ()
+                                      (select-window (emacs-os-ui-main-window))
+                                      (cond (open (funcall open rel))
+                                            (dirp (emacs-os-files-open rel))
+                                            (t (emacs-os-open-enclave-file rel))))
+                         :primary t)
+       (emacs-os-ui-pill "Tag" 'tag (lambda ()
+                                      (emacs-os-tags-tag-file-interactive (list rel))
+                                      (emacs-os-files-refresh)))
+       (unless dirp
+         (emacs-os-ui-pill "Mail" 'mail (lambda () (emacs-os-mail-compose :files (list rel)))))
+       (unless dirp
+         (emacs-os-ui-pill "Details" nil (lambda () (emacs-os-metadata-open rel)))))
+      (insert "\n")
+      (emacs-os-ui-insert-rule)
+      (insert "\n")
+      (if dirp (emacs-os-files--insert-folder rel)
+        (emacs-os-files--insert-look rel)))))
 
 (defun emacs-os-files-quicklook ()
   "Show the current file in a drawer."
@@ -416,7 +466,7 @@ The first choice is to add one from this computer."
 (defun emacs-os-files-toggle-inspector ()
   "Show or hide the preview."
   (interactive)
-  (if (and (not (emacs-os-ui-companion-p)) (< (emacs-os-ui-window-width) 150))
+  (if (and (not (emacs-os-ui-companion-p)) (not (emacs-os-ui-pane-fits-p (cddr emacs-os-files--companion))))
       (emacs-os-files-quicklook)
     (emacs-os-state-put 'preview (not (emacs-os-ui-companion-p)))
     (setq emacs-os-files--inspected nil)

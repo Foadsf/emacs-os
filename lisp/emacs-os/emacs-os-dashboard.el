@@ -44,7 +44,7 @@
   "Show Home."
   (interactive)
   (emacs-os-ui-show emacs-os-home-buffer #'emacs-os-dashboard--fill
-                    :keymap emacs-os-dashboard-mode-map :max-width 176)
+                    :keymap emacs-os-dashboard-mode-map :tall t)
   (when (and (null emacs-os-weather) (emacs-os-state-get 'weather-place))
     (emacs-os-weather-refresh)))
 
@@ -64,8 +64,8 @@
   (let ((hour (string-to-number (format-time-string "%H"))))
     (cond ((< hour 5) "Good night") ((< hour 12) "Good morning") ((< hour 18) "Good afternoon") (t "Good evening"))))
 
-(defun emacs-os-dashboard--insert-search ()
-  "Insert the search field."
+(defun emacs-os-dashboard--insert-search (low)
+  "Insert the search field, without a line below it if the window is LOW."
   (let ((text "Search files, apps and commands") (width (min 100 (1- (emacs-os-ui-window-width)))))
     (insert
      (if (emacs-os-svg-available-p)
@@ -82,7 +82,8 @@
                      (emacs-os-ui--svg-text (- w 14) 26 "Ctrl+K" 11.5 (emacs-os-color 'muted) nil "end")))))
        (emacs-os-ui-button (concat " " (string-pad (emacs-os-ui-truncate text (- width 10)) (- width 9)) "Ctrl+K ")
                            #'emacs-os-palette-open 'face 'emacs-os-search-face))
-     "\n\n")))
+     (if low "\n" "\n\n"))
+    (when (and low (display-graphic-p)) (emacs-os-ui--insert-gap 10))))
 
 (defun emacs-os-dashboard--problem (err)
   "Return card lines that say that ERR happened."
@@ -95,6 +96,31 @@
      (emacs-os-locked (signal 'emacs-os-locked nil))
      (emacs-os-rpc-error (emacs-os-dashboard--problem err))))
 
+(defun emacs-os-dashboard--month ()
+  "Return this month as card lines, a small table with the days that have events."
+  (pcase-let* ((`(,month ,today ,year) (calendar-current-date))
+               (days (calendar-last-day-of-month month year))
+               (day (- 1 (mod (+ (calendar-day-of-week (list month 1 year)) 6) 7)))
+               (busy (mapcar (lambda (e) (emacs-os-calendar--local-day (alist-get 'start_iso e))) emacs-os-calendar--events))
+               (lines nil))
+    (while (<= day days)
+      (push (vconcat
+             (list (cons (number-to-string (car (calendar-iso-from-absolute
+                                                 (calendar-absolute-from-gregorian (list month (max day 1) year)))))
+                         'muted))
+             (mapcar (lambda (i)
+                       (let ((d (+ day i)))
+                         (when (<= 1 d days)
+                           (cons (number-to-string d)
+                                 (cond ((= d today) 'amber)
+                                       ((member (format "%04d-%02d-%02d" year month d) busy) 'accent)
+                                       (t 'normal))))))
+                     (number-sequence 0 6)))
+            lines)
+      (setq day (+ day 7)))
+    (cons (vconcat (mapcar (lambda (name) (cons name 'muted)) '("Wk" "Mo" "Tu" "We" "Th" "Fr" "Sa" "Su")))
+          (nreverse lines))))
+
 (defun emacs-os-dashboard--today ()
   "Return the card about today."
   (let ((today (format-time-string "%F")) (count 0))
@@ -102,14 +128,16 @@
           :lines (emacs-os-dashboard--lines
                    (let* ((events (emacs-os-calendar--load))
                           (now (seq-filter (lambda (e) (equal (emacs-os-calendar--local-day (alist-get 'start_iso e)) today)) events))
-                          (next (seq-find (lambda (e) (string-greaterp (emacs-os-calendar--local-day (alist-get 'start_iso e)) today)) events)))
+                          (next (seq-filter (lambda (e) (string-greaterp (emacs-os-calendar--local-day (alist-get 'start_iso e)) today)) events)))
                      (setq count (length now))
                      (append (list (cons (format-time-string "%a %d %b") 'hero))
                              (mapcar (lambda (e) (cons (format "%s  %s" (emacs-os-calendar--span e) (alist-get 'title e)) 'normal))
-                                     (seq-take now 2))
+                                     (seq-take now 6))
                              (unless now (list (cons "Nothing planned today" 'muted)))
-                             (and next (list (cons (format "Next: %s, %s" (alist-get 'title next) (emacs-os-ui-when (emacs-os-calendar--local-day (alist-get 'start_iso next))))
-                                                   'muted))))))
+                             (mapcar (lambda (e) (cons (format "%s  %s" (emacs-os-ui-when (emacs-os-calendar--local-day (alist-get 'start_iso e))) (alist-get 'title e))
+                                                       'muted))
+                                     (seq-take next 6)))))
+          :more (cons "" (emacs-os-dashboard--month))
           :badge (if (> count 0) (format (if (= count 1) "%d event" "%d events") count) (format-time-string "Week %V")))))
 
 (defun emacs-os-dashboard--tasks ()
@@ -118,7 +146,7 @@
     (list :title "Tasks" :icon 'tasks :accent 'amber :action #'emacs-os-tasks-open
           :lines (emacs-os-dashboard--lines
                    (setq open (seq-remove (lambda (c) (equal (alist-get 'bucket c) "Done")) (emacs-os-rpc "tasks.list")))
-                   (if open (mapcar (lambda (c) (cons (alist-get 'title c) 'normal)) (seq-take open 4))
+                   (if open (mapcar (lambda (c) (cons (alist-get 'title c) 'normal)) (seq-take open 12))
                      (list (cons "All tasks are done." 'success))))
           :badge (and open (format "%d open" (length open))))))
 
@@ -132,7 +160,7 @@
                      (if inbox
                          (mapcar (lambda (m) (cons (concat (if (alist-get 'unread m) "● " "") (alist-get 'subject m))
                                                    (if (alist-get 'unread m) 'normal 'muted)))
-                                 (seq-take inbox 4))
+                                 (seq-take inbox 12))
                        (list (cons "No messages in the Inbox" 'muted)))))
           :badge (and (> unread 0) (format "%d unread" unread)))))
 
@@ -147,7 +175,7 @@
                          (mapcar (lambda (e) (cons (alist-get 'name e) 'normal))
                                  (seq-take (sort (copy-sequence files)
                                                  (lambda (a b) (string-greaterp (alist-get 'modified a) (alist-get 'modified b))))
-                                           4))
+                                           12))
                        (list (cons "No files yet" 'muted)))))
           :badge (and count (format (if (= count 1) "%d item" "%d items") count)))))
 
@@ -176,7 +204,7 @@
           :lines (emacs-os-dashboard--lines
                    (let ((text (string-trim (or (alist-get 'note_text (emacs-os-dashboard--note-widget)) ""))))
                      (if (string-empty-p text) (list (cons "Write something down here." 'muted))
-                       (mapcar (lambda (line) (cons line 'normal)) (seq-take (emacs-os-dashboard--wrap text) 4))))))))
+                       (mapcar (lambda (line) (cons line 'normal)) (seq-take (emacs-os-dashboard--wrap text) 12))))))))
 
 (defun emacs-os-dashboard--wrap (text)
   "Return TEXT as lines short enough for a card."
@@ -193,22 +221,26 @@
   "Fill Home."
   (let* ((active (alist-get 'active (emacs-os-rpc "session.status"))) (name (alist-get 'display_name active)))
     (when (alist-get 'locked active) (signal 'emacs-os-locked nil))
-    (insert "\n" (propertize (if (member name '(nil "Local User")) (emacs-os--greeting) (format "%s, %s" (emacs-os--greeting) name))
-                             'face 'emacs-os-title-face)
-            "\n" (propertize (format-time-string "%A, %d %B %Y, week %V") 'face 'emacs-os-muted-face) "\n\n")
-    (emacs-os-dashboard--insert-search)
-    (emacs-os-ui-insert-pills
-     (emacs-os-ui-pill "New note" 'notes #'emacs-os-notes-new :key "n")
-     (emacs-os-ui-pill "Files" 'folder #'emacs-os-files-open :key "f")
-     (emacs-os-ui-pill "Mail" 'mail #'emacs-os-mail-open :key "m")
-     (emacs-os-ui-pill "Assistant" 'assistant #'emacs-os-assistant-open :key "a")
-     (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open :key "A")
-     (emacs-os-ui-pill "Shortcuts" 'keyboard #'emacs-os-shortcuts-open :key "F1"))
-    (insert "\n")
+    (let ((low (< (emacs-os-ui-window-height) 28)))
+      (insert "\n" (propertize (if (member name '(nil "Local User")) (emacs-os--greeting) (format "%s, %s" (emacs-os--greeting) name))
+                               'face 'emacs-os-title-face)
+              (if low "   " "\n")
+              (propertize (format-time-string (if low "%A, %d %B" "%A, %d %B %Y, week %V")) 'face 'emacs-os-muted-face)
+              (if low "\n" "\n\n"))
+      (emacs-os-dashboard--insert-search low)
+      ;; In a low window the rail and the keys have to do, so that the cards fit.
+      (unless low
+        (emacs-os-ui-insert-pills
+         (emacs-os-ui-pill "New note" 'notes #'emacs-os-notes-new :key "n")
+         (emacs-os-ui-pill "Files" 'folder #'emacs-os-files-open :key "f")
+         (emacs-os-ui-pill "Mail" 'mail #'emacs-os-mail-open :key "m")
+         (emacs-os-ui-pill "Assistant" 'assistant #'emacs-os-assistant-open :key "a")
+         (emacs-os-ui-pill "Accounts" 'user #'emacs-os-accounts-open :key "A")
+         (emacs-os-ui-pill "Shortcuts" 'keyboard #'emacs-os-shortcuts-open :key "F1"))
+        (insert "\n")))
     (emacs-os-ui-insert-cards
      (list (emacs-os-dashboard--today) (emacs-os-dashboard--tasks) (emacs-os-dashboard--mail)
-           (emacs-os-dashboard--files) (emacs-os-dashboard--weather) (emacs-os-dashboard--note))
-     40 3)))
+           (emacs-os-dashboard--files) (emacs-os-dashboard--weather) (emacs-os-dashboard--note)))))
 
 (defun emacs-os-dashboard-edit-note ()
   "Edit the quick note."

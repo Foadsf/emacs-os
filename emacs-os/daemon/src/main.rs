@@ -298,6 +298,15 @@ fn wait_for_end_of_parent(ppid: u32) {
     }
 }
 
+/// Whether the `Host` header names this computer, and not a name that only begins like it.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -332,7 +341,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             if kl == "content-length" {
                 content_len = val.parse().unwrap_or(0);
             } else if kl == "host" {
-                host_ok = val.starts_with("127.0.0.1") || val.starts_with("localhost");
+                host_ok = is_loopback_host(val);
             } else if kl == "x-emacsos-token" {
                 provided_token = val.to_string();
             }
@@ -1750,6 +1759,16 @@ fn map_lock_err(e: String) -> (i32, String) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_only_this_computer_is_a_host() {
+        for good in ["127.0.0.1:54321", "127.0.0.1", "localhost:54321", "LocalHost"] {
+            assert!(is_loopback_host(good), "{good}");
+        }
+        for bad in ["", "evil.example", "127.0.0.1.evil.example", "localhost.evil.example:80", "127.0.0.1@evil.example", "127.0.0.10", "evil.example:127.0.0.1"] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn test_rpc_end_to_end_security_and_dispatch() {

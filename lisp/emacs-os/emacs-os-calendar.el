@@ -51,7 +51,9 @@
   (interactive)
   (emacs-os-ui-show emacs-os-calendar-buffer #'emacs-os-calendar-render
                     :keymap emacs-os-calendar-mode-map
-                    :companion '("*Emacs OS Agenda*" emacs-os-calendar--render-agenda 0.5 104)))
+                    :tall t
+                    :companion '("*Emacs OS Agenda*" emacs-os-calendar--render-agenda
+                                 :min 40 :max 200 :pane 44 :pane-max 90 :share 0.66 :below 34 :below-share 0.62)))
 
 (defun emacs-os-calendar--redraw ()
   "Fill the calendar and the agenda again."
@@ -102,38 +104,119 @@ BUSY is a list of days with events."
     (while (length< lines 8) (push (propertize (make-string 31 ?\s) 'face 'fixed-pitch) lines))
     (nreverse lines)))
 
-(defun emacs-os-calendar-render ()
-  "Fill the calendar."
-  (let* ((events (emacs-os-calendar--load))
-         (busy (mapcar (lambda (e) (emacs-os-calendar--local-day (alist-get 'start_iso e))) events))
-         (now (calendar-current-date))
-         (base (+ (* 12 (nth 2 now)) (1- (nth 0 now)) emacs-os-calendar--offset))
-         ;; The grid is set in the fixed font, so measure that.
-         (grid (if (display-graphic-p)
-                   (/ (* 31.0 (string-pixel-width (propertize "0" 'face 'fixed-pitch)))
-                      (emacs-os-ui-factor) 7.0)
-                 31))
-         (side-by-side (>= (emacs-os-ui-window-width) (+ grid grid 6)))
-         (months (mapcar (lambda (i)
-                           (emacs-os-calendar--month (1+ (mod (+ base i) 12)) (/ (+ base i) 12) busy))
-                         (if (or side-by-side (emacs-os-ui-companion-p)) '(0 1) '(0)))))
-    (emacs-os-ui-insert-header 'calendar "Calendar" (format-time-string "Today is %A, %d %B %Y, week %V"))
-    (emacs-os-ui-insert-pills
-     (emacs-os-ui-pill "New event" 'calendar #'emacs-os-calendar-new-event :primary t :key "n")
-     (emacs-os-ui-pill "Previous" nil #'emacs-os-calendar-previous)
-     (emacs-os-ui-pill "Today" nil #'emacs-os-calendar-today :key "t")
-     (emacs-os-ui-pill "Next" nil #'emacs-os-calendar-next)
-     (emacs-os-ui-pill "Import" nil #'emacs-os-calendar-import)
-     (emacs-os-ui-pill "Sync" 'cloud #'emacs-os-calendar-sync :key "s"))
+(defun emacs-os-calendar--month-at (n)
+  "Return (MONTH YEAR) of the month N after the first one shown."
+  (let* ((now (calendar-current-date))
+         (month (+ (* 12 (nth 2 now)) (1- (nth 0 now)) emacs-os-calendar--offset n)))
+    (list (1+ (mod month 12)) (/ month 12))))
+
+(defun emacs-os-calendar--select (day)
+  "Select DAY, a string YYYY-MM-DD."
+  (setq emacs-os-calendar--day day)
+  (emacs-os-calendar--redraw))
+
+(defun emacs-os-calendar--insert-large (height)
+  "Insert the first month HEIGHT lines high, with the events in its days."
+  (pcase-let* ((`(,month ,year) (emacs-os-calendar--month-at 0))
+               (days (calendar-last-day-of-month month year))
+               (first (mod (+ (calendar-day-of-week (list month 1 year)) 6) 7))
+               (weeks (ceiling (+ first days) 7))
+               (width (/ (- (emacs-os-ui-window-width) 5) 7.0))
+               (width (if (display-graphic-p) width (floor width)))
+               ;; The title, the names of the days, and a line between the weeks.
+               (rows (max 1 (min 7 (- (floor (- height 3 (if (display-graphic-p) (* 0.7 weeks) weeks)) weeks) 1))))
+               (today (emacs-os-calendar--today)) (selected (or emacs-os-calendar--day today))
+               (day (- 1 first)))
+    (insert (propertize (format "%s %d" (calendar-month-name month) year) 'face 'emacs-os-amber-face) "\n"
+            (propertize "Wk" 'face 'emacs-os-muted-face))
+    (dotimes (i 7)
+      (insert (emacs-os-ui--space-to (+ 4 (* i width)))
+              (propertize (nth i (if (>= width 14) '("Monday" "Tuesday" "Wednesday" "Thursday" "Friday" "Saturday" "Sunday")
+                                   '("Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun")))
+                          'face 'emacs-os-muted-face)))
     (insert "\n")
-    (if side-by-side
-        (cl-mapc (lambda (left right)
-                   (insert left (emacs-os-ui--space-to (+ grid 5)) right "\n"))
-                 (nth 0 months) (nth 1 months))
-      (dolist (month months)
-        (insert (string-join month "\n") "\n\n")))
-    (unless (emacs-os-ui-companion-p)
-      (emacs-os-calendar--insert-agenda))))
+    (dotimes (_ weeks)
+      (emacs-os-ui-insert-rule)
+      (let ((week (mapcar (lambda (i)
+                            (let ((d (+ day i)))
+                              (when (<= 1 d days)
+                                (let ((iso (format "%04d-%02d-%02d" year month d)))
+                                  (list d iso (seq-filter (lambda (e) (equal (emacs-os-calendar--local-day (alist-get 'start_iso e)) iso))
+                                                          emacs-os-calendar--events))))))
+                          (number-sequence 0 6))))
+        (insert (propertize (number-to-string (car (calendar-iso-from-absolute
+                                                    (calendar-absolute-from-gregorian (list month (max day 1) year)))))
+                            'face 'emacs-os-muted-face))
+        (dotimes (i 7)
+          (pcase (nth i week)
+            (`(,d ,iso ,_)
+             (insert (emacs-os-ui--space-to (+ 4 (* i width)))
+                     (emacs-os-ui-button (format " %d " d) (lambda () (emacs-os-calendar--select iso))
+                                         'face (cond ((equal iso selected) 'emacs-os-bar-active-face)
+                                                     ((equal iso today) 'emacs-os-amber-face)
+                                                     (t 'default))
+                                         'help-echo iso)))))
+        (insert "\n")
+        (dotimes (row rows)
+          (dotimes (i 7)
+            (pcase (nth i week)
+              (`(,_ ,iso ,events)
+               (when-let* ((event (nth row events)))
+                 (insert (emacs-os-ui--space-to (+ 4 (* i width))))
+                 (if (and (= row (1- rows)) (length> events rows))
+                     (insert (emacs-os-ui-button (emacs-os-ui-truncate (format " +%d more" (- (length events) row)) (- width 1.5))
+                                                 (lambda () (emacs-os-calendar--select iso)) 'face 'emacs-os-muted-face))
+                   (let ((time (if (length> (alist-get 'start_iso event) 10)
+                                   (concat (substring (emacs-os-calendar--span event) 0 5) " ") "")))
+                     (insert (emacs-os-ui-button (emacs-os-ui-truncate (concat " " time (alist-get 'title event)) (- width 1.5))
+                                                 (lambda () (emacs-os-calendar--show event))
+                                                 'face 'emacs-os-accent-face
+                                                 'help-echo (concat time (alist-get 'title event))))))))))
+          (insert "\n")))
+      (setq day (+ day 7)))))
+
+(defun emacs-os-calendar--insert-small (height)
+  "Insert as many small months as fit into HEIGHT lines."
+  (let* ((busy (mapcar (lambda (e) (emacs-os-calendar--local-day (alist-get 'start_iso e))) emacs-os-calendar--events))
+         ;; It mixes the fixed font with that of the view, so measure a line.
+         (grid (emacs-os-ui-string-width (nth 1 (apply #'emacs-os-calendar--month
+                                                       (append (emacs-os-calendar--month-at 0) (list busy))))))
+         (room (- (emacs-os-ui-window-width) 2))
+         (across (max 1 (min 4 (floor (+ room 3) (+ grid 3)))))
+         ;; Far enough apart to be read as months.
+         (gap (if (= across 1) 3 (min 6 (/ (- room (* across grid)) (float (1- across))))))
+         (down (if (emacs-os-ui-companion-p) (max 1 (min 3 (floor (1+ height) 9))) 1)))
+    (dotimes (row down)
+      (let ((months (mapcar (lambda (i)
+                              (pcase-let ((`(,month ,year) (emacs-os-calendar--month-at (+ (* row across) i))))
+                                (emacs-os-calendar--month month year busy)))
+                            (number-sequence 0 (1- across)))))
+        (dotimes (line 8)
+          (dotimes (i across)
+            (unless (= i 0) (insert (emacs-os-ui--space-to (* i (+ grid gap)))))
+            (insert (nth line (nth i months))))
+          (insert "\n"))
+        (insert "\n")))))
+
+(defun emacs-os-calendar-render ()
+  "Fill the calendar.
+Where there is room it is a month with its events, else small months."
+  (emacs-os-calendar--load)
+  (emacs-os-ui-insert-header 'calendar "Calendar" (format-time-string "Today is %A, %d %B %Y, week %V"))
+  (emacs-os-ui-insert-pills
+   (emacs-os-ui-pill "New event" 'calendar #'emacs-os-calendar-new-event :primary t :key "n")
+   (emacs-os-ui-pill "Previous" nil #'emacs-os-calendar-previous)
+   (emacs-os-ui-pill "Today" nil #'emacs-os-calendar-today :key "t")
+   (emacs-os-ui-pill "Next" nil #'emacs-os-calendar-next)
+   (emacs-os-ui-pill "Import" nil #'emacs-os-calendar-import)
+   (emacs-os-ui-pill "Sync" 'cloud #'emacs-os-calendar-sync :key "s"))
+  (insert "\n")
+  (let ((height (emacs-os-ui-lines-left)))
+    (if (and (emacs-os-ui-companion-p) (>= (emacs-os-ui-window-width) 82) (>= height 20))
+        (emacs-os-calendar--insert-large height)
+      (emacs-os-calendar--insert-small height)))
+  (unless (emacs-os-ui-companion-p)
+    (emacs-os-calendar--insert-agenda)))
 
 (defun emacs-os-calendar--render-agenda ()
   "Fill the agenda next to the calendar."

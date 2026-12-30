@@ -2,7 +2,7 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::sync_channel;
@@ -264,7 +264,8 @@ impl<F: Fn(u64, u64)> Read for CountingReader<'_, F> {
 
 /// Unpack a tar.gz into DEST.  Decompression is sequential, but most of the
 /// time goes to creating thousands of files that a virus scanner looks at one
-/// by one, so several threads write them.
+/// by one, so several threads write them.  All files get the same time: Emacs
+/// complains about a compiled file that is older than its source.
 fn unpack_bundle<F: Fn(u64, u64)>(bundle: &[u8], dest: &Path, report: &F) -> Result<(), String> {
     type Job = (PathBuf, Vec<u8>, u32);
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
@@ -272,6 +273,7 @@ fn unpack_bundle<F: Fn(u64, u64)>(bundle: &[u8], dest: &Path, report: &F) -> Res
     let rx = Arc::new(Mutex::new(rx));
     let reader = CountingReader { data: bundle, total: bundle.len() as u64, report };
     let mut archive = Archive::new(GzDecoder::new(reader));
+    let time = SystemTime::now();
 
     std::thread::scope(|scope| {
         let writers: Vec<_> = (0..threads)
@@ -281,7 +283,7 @@ fn unpack_bundle<F: Fn(u64, u64)>(bundle: &[u8], dest: &Path, report: &F) -> Res
                     loop {
                         let job = rx.lock().unwrap().recv();
                         let Ok((path, data, mode)) = job else { return Ok(()) };
-                        write_file(&path, &data, mode).map_err(|e| format!("write {}: {}", path.display(), e))?;
+                        write_file(&path, &data, mode, time).map_err(|e| format!("write {}: {}", path.display(), e))?;
                     }
                 })
             })
@@ -326,8 +328,10 @@ fn unpack_bundle<F: Fn(u64, u64)>(bundle: &[u8], dest: &Path, report: &F) -> Res
     })
 }
 
-fn write_file(path: &Path, data: &[u8], _mode: u32) -> std::io::Result<()> {
-    fs::write(path, data)?;
+fn write_file(path: &Path, data: &[u8], _mode: u32, time: SystemTime) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(data)?;
+    file.set_modified(time)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -663,6 +667,8 @@ mod tests {
         for n in &names {
             assert_eq!(fs::read_to_string(dir.join(n)).unwrap(), *n);
         }
+        let time = |n: &String| fs::metadata(dir.join(n)).unwrap().modified().unwrap();
+        assert!(names.iter().all(|n| time(n) == time(&names[0])), "files have different times");
         let (done, total) = *last.lock().unwrap();
         assert!(total > 0 && done == total);
         fs::remove_dir_all(&dir).unwrap();
