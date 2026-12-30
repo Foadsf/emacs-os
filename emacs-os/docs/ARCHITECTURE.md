@@ -70,7 +70,7 @@ flowchart TB
 Transport: HTTP/1.1 `POST /rpc` on `127.0.0.1:<ephemeral_port>` (strict `Host` header loopback validation; rejects any request without exact `X-EmacsOS-Token: <64-hex>`). Startup prints a single JSON handshake line on `stdout`:
 
 ```json
-{"port": 54321, "token": "<64-hex>", "version": "0.6.2", "pid": 12345}
+{"port": 54321, "token": "<64-hex>", "version": "0.6.3", "pid": 12345}
 ```
 
 Watchdog: Daemon monitors parent PID (`--parent-pid <pid>`) and exits cleanly within 2 seconds if the parent Emacs process terminates.
