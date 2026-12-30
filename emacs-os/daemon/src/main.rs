@@ -4,6 +4,8 @@ mod assistant;
 mod calc;
 mod calendar;
 mod cloud;
+#[cfg(any(windows, test))]
+mod console;
 mod enclave;
 mod mail;
 mod metadata;
@@ -104,6 +106,13 @@ fn main() {
     #[cfg(windows)]
     keep_pipes_private();
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|a| a == "--console") {
+        std::process::exit(console::run(&args[2..]).unwrap_or_else(|e| {
+            println!("{e}");
+            1
+        }));
+    }
     let mut data_dir: Option<PathBuf> = None;
     let mut parent_pid: Option<u32> = None;
     let mut selftest = false;
