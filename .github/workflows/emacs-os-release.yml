@@ -171,6 +171,9 @@ jobs:
         with:
           name: emacs-os-windows-${{ matrix.arch }}
           path: dist/emacs-os-*-windows-${{ matrix.arch }}.exe
+      - name: Screen and Keyboard of the Console
+        shell: pwsh
+        run: python emacs-os/tests/windows_console.py (Get-Item dist/emacs-os-*-windows-*.exe)
 
   build-macos-from-linux:
     name: Monolith macOS Universal 2 (arm64 + x86_64 via Linux Zig + rcodesign)
