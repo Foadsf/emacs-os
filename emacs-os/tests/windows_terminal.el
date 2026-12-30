@@ -45,6 +45,7 @@
   "Type the command that starts `vim'."
   (terminal-test-type (format "& '%s' -u NONE -N +'set nu ls=2' note.txt\r" terminal-test-vim)))
 
+;; A long path wraps, so the prompt can take several lines.
 ;; Each step: a name, what to do, and what must become true (a text in the window, or a function).
 (defvar terminal-test-steps
   `(("prompt" emacs-os-terminal-open "files>$")
@@ -69,7 +70,7 @@
                  (run-with-timer 4 nil #'terminal-test-type "\C-c\C-c"))
      "^Control-C\n\\(?:.*\n\\)*.*files>$")
     ("the end of the shell" ,(lambda () (terminal-test-type "exit\r")) "^Process .* finished")
-    ("a second terminal" emacs-os-terminal-open "\\`.*files>$")
+    ("a second terminal" emacs-os-terminal-open "\\`[^>]*files>$")
     ("vim again" terminal-test-start-vim "\\` *1 Grüße\n")
     ("closing the terminal while vim runs"
      ,(lambda () (let ((start (float-time)) (kill-buffer-query-functions nil))
@@ -78,7 +79,7 @@
      ,(lambda ()
         (terminal-test-say "     it took %.2f s" terminal-test-killed)
         (or (and (< terminal-test-killed 2) (not (get-process "Emacs OS Terminal"))) (error "Too slow, or still there"))))
-    ("a third terminal" emacs-os-terminal-open "\\`.*files>$")
+    ("a third terminal" emacs-os-terminal-open "\\`[^>]*files>$")
     ("vim for quitting" terminal-test-start-vim "\\` *1 Grüße\n"))
   "What is left to do.")
 
