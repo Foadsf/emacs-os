@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pathlib
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -41,7 +42,12 @@ def window(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
         log, _ = p.communicate()
     text = report.read_text() if report.is_file() else "NO REPORT"
     print("WINDOW:", text, "\n", log)
-    return text.startswith("STARTED") and ("window=ns" in text and "focus=t" in text if MAC else f"window=pgtk display={env.get('WAYLAND_DISPLAY') or env.get('DISPLAY')}" in text) and "Emacs OS Home" in text
+    size = re.search(r"size=(\d+)x", text)
+    if MAC:
+        right = "window=ns" in text and "focus=t" in text
+    else:  # on a screen of 1280 pixels
+        right = f"window=pgtk display={env.get('WAYLAND_DISPLAY') or env.get('DISPLAY')}" in text and bool(size) and int(size[1]) > 1100
+    return text.startswith("STARTED") and right and "Emacs OS Home" in text
 
 
 def terminal(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:

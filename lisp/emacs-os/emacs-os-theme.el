@@ -313,12 +313,19 @@
 
 (defun emacs-os-theme--place-frame ()
   "Give the first window a comfortable size that fits its screen."
-  (let* ((factor (/ (float (aref (font-info (face-font 'default)) 2))
+  ;; Until GTK has reported the first size, showing the tab bar would bring that size back.
+  (when (eq window-system 'pgtk) (accept-process-output nil 0.1))
+  (let* ((frame (selected-frame))
+         (factor (/ (float (aref (font-info (face-font 'default)) 2))
                     (* 13.6 (/ (emacs-os-zoom-percent) 100.0))))
          (area (frame-monitor-workarea))
          (w (min (round (* 1280 factor)) (- (nth 2 area) 80)))
          (h (min (round (* 800 factor)) (- (nth 3 area) 100))))
     (set-frame-size nil w h t)
+    (when (eq window-system 'pgtk)     ; once more, if a slow system needed longer
+      (run-with-timer 0.5 nil (lambda ()
+                                (when (and (frame-live-p frame) (< (frame-pixel-width frame) (* 0.9 w)))
+                                  (set-frame-size frame w h t)))))
     (set-frame-position nil
                         (+ (nth 0 area) (max 0 (/ (- (nth 2 area) w) 2)))
                         (+ (nth 1 area) (max 0 (/ (- (nth 3 area) h 40) 2))))))
