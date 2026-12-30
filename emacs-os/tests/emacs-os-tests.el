@@ -116,6 +116,27 @@ A copied text of 32 KB once blocked the clipboard view for minutes."
     (should (< (- (float-time) start) 1)))
   (should (equal (emacs-os-ui-truncate "short\ntext" 40) "short text")))
 
+(ert-deftest emacs-os-test-views-follow-the-width-behind-a-prompt ()
+  "A view gets its new width while a prompt is open, and the layout after it."
+  (unwind-protect
+      (cl-letf* ((prompt t) (synced 0)
+                 ((symbol-function 'active-minibuffer-window) (lambda () prompt))
+                 ((symbol-function 'emacs-os-sidebar-sync-width) (lambda () (cl-incf synced))))
+        (emacs-os-ui-show "*Width*" (lambda () (insert (make-string (emacs-os-ui-window-width) ?x))))
+        (let ((before (buffer-size)))
+          (split-window-right)
+          (emacs-os-ui--follow-size)
+          (should (< (buffer-size) before))
+          (should (= synced 0))
+          (should (memq #'emacs-os-ui--resized minibuffer-exit-hook))
+          (setq prompt nil)
+          (emacs-os-ui--follow-size)
+          (should (= synced 1))
+          (should-not (memq #'emacs-os-ui--resized minibuffer-exit-hook))))
+    (remove-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+    (delete-other-windows)
+    (when (get-buffer "*Width*") (kill-buffer "*Width*"))))
+
 (ert-deftest emacs-os-test-terminal-keys ()
   "Escape and most function keys reach the program in the terminal."
   (should (eq (keymap-lookup term-raw-map "<escape>") #'emacs-os-terminal-escape))

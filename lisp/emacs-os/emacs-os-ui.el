@@ -634,25 +634,31 @@ takes the main window instead.  See `emacs-os-ui-show' for KEYMAP."
 
 (defvar emacs-os-ui--resize-timer nil)
 
-(defun emacs-os-ui--resized (_frame)
+(defun emacs-os-ui--resized (&optional _frame)
   "Schedule drawing the views that have a new width."
   (unless emacs-os-ui--resize-timer
     (setq emacs-os-ui--resize-timer
           (run-with-timer 0.12 nil #'emacs-os-ui--follow-size))))
 
 (defun emacs-os-ui--follow-size ()
-  "Draw all views again whose window has another width now."
+  "Draw all views again whose window has another width now.
+Behind a prompt no window is opened or closed, since the prompt brings
+back the windows that it found.  That follows when it ends."
   (setq emacs-os-ui--resize-timer nil)
-  (unless (active-minibuffer-window)
-    (when (fboundp 'emacs-os-sidebar-sync-width) (emacs-os-sidebar-sync-width))
+  (let ((prompt (active-minibuffer-window)))
+    (if prompt
+        (add-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+      (remove-hook 'minibuffer-exit-hook #'emacs-os-ui--resized)
+      (when (fboundp 'emacs-os-sidebar-sync-width) (emacs-os-sidebar-sync-width)))
     (dolist (w (window-list nil 'nomini))
       (when (window-live-p w)
         (with-current-buffer (window-buffer w)
           (when (and (derived-mode-p 'emacs-os-view-mode)
                      (not (eql emacs-os-view--rendered-width (window-body-width w t))))
-            (unless (or (window-parameter w 'window-side) (window-parameter w 'emacs-os-companion))
+            (unless (or prompt (window-parameter w 'window-side) (window-parameter w 'emacs-os-companion))
               (emacs-os-ui--sync-companion w))
-            (emacs-os-ui-render)))))))
+            (emacs-os-ui-render)
+            (when prompt (setq emacs-os-view--rendered-width nil))))))))
 
 (declare-function emacs-os-sidebar-sync-width "emacs-os-sidebar")
 
