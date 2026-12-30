@@ -15,7 +15,8 @@ LISP = r'''
 (run-with-timer 4 nil (lambda ()
   (defun say (f &rest a) (write-region (concat (apply #'format f a) "\n") nil "@out@" t 'quiet))
   (defun sh (command)
-    (let ((p (start-process-shell-command "sh" (generate-new-buffer "sh") command)) (n 0))
+    (let* ((process-connection-type nil)  ; a terminal would end xclip when sh ends
+           (p (start-process-shell-command "sh" (generate-new-buffer "sh") command)) (n 0))
       (while (and (process-live-p p) (< (setq n (1+ n)) 300)) (sit-for 0.1))
       (with-current-buffer (process-buffer p) (car (split-string (buffer-string) "\n")))))
   (defun offer (file) (sh (format "xclip -i -selection clipboard %s >/dev/null 2>&1; sleep 0.3" file)))
