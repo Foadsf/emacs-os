@@ -149,6 +149,8 @@ jobs:
           & $out --print-version
           & $out --selftest
           python emacs-os/tests/test_portable_monolith.py $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./emacs-os/tests/windows_window.ps1 $out
       - uses: actions/upload-artifact@v4
         with:
           name: emacs-os-windows-${{ matrix.arch }}

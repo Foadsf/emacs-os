@@ -14,7 +14,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_SINGLELINE, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::Console::{
-    AllocConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
+    AllocConsole, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
+    SetConsoleCtrlHandler, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -37,11 +38,17 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Let go of a console that Windows opened for this process alone.
+/// Let go of a console that Windows opened for this process alone.  Its standard handles
+/// go with it: Windows before 11 24H2 refuses to start a child that would inherit them.
 pub fn detach_own_console() {
     let mut pids = [0u32; 2];
     unsafe {
         if GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 {
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                if GetConsoleMode(GetStdHandle(id), &mut 0) != 0 {
+                    SetStdHandle(id, null_mut());
+                }
+            }
             FreeConsole();
         }
     }
