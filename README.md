@@ -4,7 +4,9 @@
 
 Every GitHub Release ships one portable file for each of `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, `windows-arm64`, `macos-arm64`, `macos-x86_64` and `macos-universal`, with `SHA256SUMS`. These files contain everything, Emacs included, and need no installation (no Python, no Node, no package manager). Up to v0.6.1, the Linux files needed GTK 3 and other libraries of a recent system, and the Windows files needed the Microsoft Visual C++ runtime. Up to v0.6.2, a double click on the Windows files failed on Windows Server 2022, and probably on every Windows before 11 24H2.
 
-The files need no particular processor or graphics card. The Linux files are tested on emulated processors from 2003 (AMD Opteron) and 2006 (Intel Core 2) and on the one of the Raspberry Pi 3. On Linux, web pages are shown as text; the sign-in window needs Chromium, Chrome, Brave or Edge, and without them you sign in with a code.
+The files need no particular processor or graphics card. The Linux files are tested on emulated processors from 2003 (AMD Opteron) and 2006 (Intel Core 2) and on the one of the Raspberry Pi 3.
+
+Web pages and sign-in open in windows of Emacs OS, not in your browser. On Linux they are drawn by WebKitGTK, which the files contain, without the graphics card; on macOS by the WebKit of the system; on Windows by an installed Edge, Chrome or Brave. On Linux 5.13 and later, the processes that run web pages cannot read your files. Fixes for the web engine on Linux come only with a new version of Emacs OS, and video and sound do not play in it.
 
 The macOS files need macOS 13 or later. They are put together on Linux CI runners with Zig, `cargo-zigbuild`, `macho.py` and `rcodesign`, and contain the unchanged GNU Emacs 30.2 from [emacs-builds](https://github.com/jimeh/emacs-builds/releases/tag/Emacs-30.2) ([source](https://github.com/emacs-mirror/emacs/tree/emacs-30.2)) with the shell and the service of Emacs OS. The macOS files of v0.6.0 and earlier do not work.
 
