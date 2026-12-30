@@ -303,9 +303,16 @@ def collect_linux_runtime(emacs_bin: pathlib.Path, stage: pathlib.Path) -> None:
     if not (stage / "share" / "terminfo" / "x" / "xterm-256color").is_file():
         raise RuntimeError("the description of xterm-256color is missing")
 
-    # The licences of what we pass on.
+    licences = copy_licences(sources, stage)
+    size = sum(p.stat().st_size for p in lib.iterdir() if p.is_file())
+    print(f"Bundled {len(sources)} shared libraries ({size / 1e6:.0f} MB) and {licences} licences")
+    collect_linux_web(stage)
+
+
+def copy_licences(sources: list[pathlib.Path], stage: pathlib.Path) -> int:
+    """Add the licences of the packages that SOURCES come from."""
     licenses = stage / "share" / "licenses"
-    licenses.mkdir()
+    licenses.mkdir(exist_ok=True)
     for src in sources:
         for path in dict.fromkeys((src, src.resolve(), pathlib.Path(str(src).removeprefix("/usr")))):
             r = subprocess.run(["dpkg", "-S", str(path)], capture_output=True, text=True)
@@ -315,8 +322,68 @@ def collect_linux_runtime(emacs_bin: pathlib.Path, stage: pathlib.Path) -> None:
                 if text.is_file():
                     shutil.copy2(text, licenses / f"{package}.txt")
                 break
-    size = sum(p.stat().st_size for p in lib.iterdir() if p.is_file())
-    print(f"Bundled {len(sources)} shared libraries ({size / 1e6:.0f} MB) and {len(list(licenses.iterdir()))} licences")
+    return len(list(licenses.iterdir()))
+
+
+def replace_path(library: pathlib.Path, old: str, new: str) -> None:
+    """Put the relative path NEW in the place of OLD in LIBRARY, which must keep its size."""
+    data, spare = library.read_bytes(), len(old) - len(new)
+    if old.encode() not in data or spare < 0 or spare == 1:
+        raise RuntimeError(f"{library.name} does not contain {old}, or {new} is too long")
+    padded = "./" * (spare // 2) + "/" * (spare % 2) + new
+    library.write_bytes(data.replace(old.encode(), padded.encode()))
+
+
+def collect_linux_web(stage: pathlib.Path) -> None:
+    """Bundle WebKitGTK and the web window, see emacs-os/linux/web_start.c."""
+    source = pathlib.Path(__file__).resolve().parent.parent / "linux"
+    lib, web = stage / "lib", stage / "lib" / "web"
+    real, starters, gio = web / "real", web / "exec", web / "gio"
+    for d in (real, starters, gio, web / "gst"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    def pkg_config(*args: str) -> list[str]:
+        return subprocess.check_output(["pkg-config", *args, "webkit2gtk-4.1"], text=True).split()
+
+    harden = ["-O2", "-Wall", "-fPIE", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2", "-Wl,-z,relro,-z,now", "-s"]
+    starter = stage / "bin" / "emacs-os-webview"
+    subprocess.check_call(["gcc", *harden, "-static-pie", str(source / "web_start.c"), "-o", str(starter)])
+    refuse_host_runtime(starter)
+    subprocess.check_call(["gcc", *harden, "-pie", str(source / "web_view.c"), "-o", str(real / "emacs-os-webview"),
+                           *pkg_config("--cflags", "--libs")])
+
+    libdir = pathlib.Path(pkg_config("--variable=libdir")[0])
+    webkit = libdir / "webkit2gtk-4.1"
+    programs = [p for p in sorted(webkit.iterdir()) if p.name.startswith("WebKit") and p.is_file()]
+    for p in programs:
+        shutil.copy2(p, real / p.name)
+        shutil.copy2(starter, starters / p.name)
+    shutil.copytree(webkit / "injected-bundle", starters / "injected-bundle", dirs_exist_ok=True)
+    tls = libdir / "gio" / "modules" / "libgiognutls.so"
+    shutil.copy2(tls, gio / tls.name)
+    shutil.copy2("/etc/ssl/certs/ca-certificates.crt", web / "ca-certificates.crt")
+
+    needed: dict[str, pathlib.Path] = {}
+    for p in [real / "emacs-os-webview", *programs, *(webkit / "injected-bundle").iterdir(), tls]:
+        out = subprocess.check_output(["ldd", str(p)], text=True)
+        if "not found" in out:
+            raise RuntimeError(f"{p.name} lacks libraries here:\n{out}")
+        needed.update({pathlib.Path(m).name: pathlib.Path(m) for m in re.findall(r"(?:=> )?(/\S+) \(0x", out)})
+    # These two hold paths of the host; the window runs where the relative ones exist.
+    patched = {n: web / n for n in needed if n.startswith(("libwebkit2gtk-4.1.so", "libgnutls.so"))}
+    for name, src in needed.items():
+        dst = patched.get(name, lib / name)
+        if not dst.exists():
+            shutil.copy2(src, dst)
+            dst.chmod(0o755)
+    for name, dst in patched.items():
+        if name.startswith("libwebkit"):
+            replace_path(dst, str(webkit), "lib/web/exec")
+        else:
+            replace_path(dst, "/etc/ssl/certs/ca-certificates.crt", "ca.crt")
+    copy_licences([*needed.values(), *programs, tls], stage)
+    size = sum(p.stat().st_size for p in web.rglob("*") if p.is_file())
+    print(f"Bundled WebKitGTK {' '.join(pkg_config('--modversion'))} with {len(needed)} libraries ({size / 1e6:.0f} MB in lib/web)")
 
 
 def collect_macos_dylibs(emacs_bin: pathlib.Path, out_lib_dir: pathlib.Path) -> int:

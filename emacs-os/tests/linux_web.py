@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Open web pages with the bundled engine on systems that have none: linux_web.py EXE|RUNTIME OUT_DIR [IMAGE...]
+
+Needs docker, xwininfo, ImageMagick and an X server without access control (xvfb-run -s "-ac ...").
+"""
+from __future__ import annotations
+
+import http.server
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+PAGE = b"""<!doctype html><meta charset=utf-8><title>loading</title>
+<body style="font:20px sans-serif;background:#fff"><h1>Web page</h1><p>Text, \xc3\xa4\xc3\xb6\xc3\xbc, \xe2\x82\xac</p>
+<canvas id=c width=200 height=60></canvas><script>
+(async () => {
+  const c = document.getElementById("c").getContext("2d"); c.fillStyle = "#e80"; c.fillRect(0, 0, 200, 60);
+  const drawn = c.getImageData(5, 5, 1, 1).data[0];
+  const visits = +(document.cookie.match(/visits=(\\d+)/) || [0, 0])[1] + 1;
+  document.cookie = "visits=" + visits;
+  localStorage.x = "kept";
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("x"));
+  const echo = await (await fetch("/echo", {method: "POST", body: "sent"})).text();
+  document.title = `drawn=${drawn} visits=${visits} stored=${localStorage.x} hash=${hash.byteLength} echo=${echo}`;
+})().catch(e => document.title = "failed " + e);
+</script>"""
+
+IMAGES = ("ubuntu:22.04", "debian:12", "fedora:latest", "almalinux:9", "opensuse/leap:15.6", "archlinux:latest", "alpine:latest")
+
+PROBE = r"""
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main (void)
+{
+  char p[4096]; struct sockaddr_in a = { AF_INET, htons (atoi (getenv ("PORT"))), { htonl (INADDR_LOOPBACK) } };
+  snprintf (p, sizeof p, "%s/secret", getenv ("HOME"));
+  int s = socket (AF_INET, SOCK_STREAM, 0);
+  printf ("secret=%d write=%d network=%d fonts=%d\n", !!fopen (p, "r"), !!fopen (strcat (p, "2"), "w"),
+	  connect (s, (void *) &a, sizeof a) == 0, !!fopen ("/usr/share/fonts/probe", "r"));
+}
+"""
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, body: bytes, kind: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.reply(PAGE, "text/html")
+
+    def do_POST(self) -> None:
+        self.reply(self.rfile.read(int(self.headers["Content-Length"])), "text/plain")
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def titles() -> list[str]:
+    out = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, errors="replace").stdout
+    return re.findall(r'0x\w+ "([^"]*)": \("emacs-os', out)
+
+
+def wait_title(pattern: str, seconds: float) -> str:
+    end, seen = time.time() + seconds, ""
+    while time.time() < end:
+        for seen in titles():
+            if re.search(pattern, seen):
+                return seen
+        time.sleep(0.3)
+    return ""
+
+
+def pages(run: list[str], url: str, shot: pathlib.Path) -> dict[str, bool]:
+    """Open windows with the command RUN and report what works."""
+    ok: dict[str, bool] = {}
+    log = open(shot.with_suffix(".log"), "w")
+
+    def window(address: str, pattern: str, seconds: float = 45) -> tuple[subprocess.Popen[bytes], str]:
+        start = time.time()
+        p = subprocess.Popen([*run, address, "/tmp/profile", "40,30,900,600", "Test"], stdout=log, stderr=log)
+        title = wait_title(pattern, seconds)
+        print(f"      {time.time() - start:4.1f} s  {title or f'NOT {pattern}: {titles()}'}", flush=True)
+        return p, title
+
+    p, title = window(url, r"echo=|failed")
+    ok["scripts, storage and requests"] = "drawn=238 visits=1 stored=kept hash=32 echo=sent" in title
+    subprocess.run(["import", "-window", "root", str(shot)])
+    q, title = window(url, r"visits=2")
+    ok["windows share a session"] = bool(title)
+    p.kill(), q.kill()
+    ok["a window ends with its program"] = any(not titles() or time.sleep(0.3) for _ in range(20))
+    p, title = window("https://example.com/", r"Example Domain")
+    ok["https"] = title.startswith("example.com ")
+    q, title = window("https://expired.badssl.com/", r"not valid")
+    ok["bad certificates are refused"] = bool(title)
+    p.kill(), q.kill()
+    return ok
+
+
+def confined(runtime: pathlib.Path, port: int) -> bool:
+    """Run a program in the place of the process of web pages and see what it can reach."""
+    with tempfile.TemporaryDirectory(dir=pathlib.Path.home()) as d:
+        top = pathlib.Path(d)
+        (top / "lib/web/exec").mkdir(parents=True), (top / "lib/web/real").mkdir()
+        for lib in (runtime / "lib").glob("*.so*"):
+            if lib.name.startswith(("ld-linux", "libc.so")):
+                shutil.copy2(lib, top / "lib")
+        for name in ("WebKitWebProcess", "WebKitNetworkProcess"):
+            shutil.copy2(runtime / "lib/web/exec" / name, top / "lib/web/exec")
+        (top / "secret").write_text("x")
+        (top / "p.c").write_text(PROBE)
+        out = {}
+        for name in ("WebKitWebProcess", "WebKitNetworkProcess"):
+            subprocess.check_call(["gcc", str(top / "p.c"), "-o", str(top / "lib/web/real" / name)])
+            (top / "work").mkdir(exist_ok=True)
+            home = {**os.environ, "HOME": "/tmp/probe-home", "PORT": str(port)}
+            pathlib.Path("/tmp/probe-home").mkdir(exist_ok=True)
+            pathlib.Path("/tmp/probe-home/secret").write_text("x")
+            out[name] = subprocess.run([str(top / "lib/web/exec" / name)], cwd=top / "work", env=home, capture_output=True, text=True).stdout
+        print("      web pages:", out["WebKitWebProcess"].strip(), "| network:", out["WebKitNetworkProcess"].strip())
+        # Without the second line the first would prove nothing.
+        return "secret=0 write=0 network=0" in out["WebKitWebProcess"] and "secret=1 write=1 network=1" in out["WebKitNetworkProcess"]
+
+
+def main() -> int:
+    given, out, images = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve(), sys.argv[3:] or IMAGES
+    out.mkdir(parents=True, exist_ok=True)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    bad = 0
+    with tempfile.TemporaryDirectory(prefix="emacs-os-web-") as d:
+        if given.is_file():
+            subprocess.check_call(["cp", str(given), f"{d}/emacs-os"])
+            subprocess.check_call([f"{d}/emacs-os", "--selftest"], env={**os.environ, "EMACS_OS_DATA": f"{d}/data"})
+            given = next(pathlib.Path(d).rglob(".emacs-os-bundle.sha256")).parent
+        ok = confined(given, port)
+        bad += not ok
+        print("OK   " if ok else "FAIL ", "web pages reach neither files nor network by themselves", flush=True)
+        for image in images:
+            if subprocess.run(["docker", "pull", "-q", image], capture_output=True).returncode:
+                print("SKIP ", image)
+                continue
+            name = re.sub(r"\W", "-", image)
+            box = subprocess.check_output(["docker", "run", "-d", "--rm", "--init", "--network", "host", "-e", "DISPLAY", "-e", "EMACS_OS_WEB_DEBUG=1",
+                                           "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{given}:/runtime:ro", image, "sleep", "600"], text=True).strip()
+            print(f"      {image}", flush=True)
+            try:
+                run = ["docker", "exec", "-i", box, "/runtime/bin/emacs-os-webview"]
+                result = pages(run, f"http://127.0.0.1:{port}/", out / f"web-{name}.png")
+                subprocess.run([*run, "--quit", "/tmp/profile"], timeout=20)
+                left = subprocess.run(["docker", "top", box, "-o", "pid,args"], capture_output=True, text=True).stdout
+                result["it ends when told to"] = "WebKit" not in left and "real/emacs-os-webview" not in left
+            finally:
+                subprocess.run(["docker", "kill", box], capture_output=True)
+            failed = [k for k, v in result.items() if not v]
+            bad += bool(failed)
+            print("FAIL " if failed else "OK   ", image, "; ".join(failed), flush=True)
+            if failed:
+                print((out / f"web-{name}.log").read_text(errors="replace")[-2500:], flush=True)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
