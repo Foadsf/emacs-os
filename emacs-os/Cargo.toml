@@ -3,13 +3,13 @@ members = ["daemon", "launcher"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Foadsf/emacs-os"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3 # "z" draws PDF pages four times slower and saves 5 MB of 90
 lto = true
 codegen-units = 1
 strip = true

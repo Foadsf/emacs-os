@@ -18,6 +18,10 @@ mod search;
 mod tags;
 mod webview;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use chrono::Utc;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};

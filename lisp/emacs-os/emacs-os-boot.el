@@ -13,6 +13,12 @@
   (setq native-comp-jit-compilation nil
         native-comp-enable-subr-trampolines nil))
 
+;; The launcher sets these for the libraries in the Linux bundle, which have
+;; read them by now.  Programs that start from here belong to the host.
+(when (and (eq system-type 'gnu/linux) (equal (getenv "GDK_PIXBUF_MODULE_FILE") "/dev/null"))
+  (dolist (name '("GDK_PIXBUF_MODULE_FILE" "GTK_IM_MODULE_FILE" "GIO_MODULE_DIR" "GSETTINGS_SCHEMA_DIR"))
+    (setenv name nil)))
+
 (require 'cl-lib)
 (require 'emacs-os-state)
 (require 'emacs-os-theme)
@@ -65,6 +71,8 @@
         (when (emacs-os-rpc-safe "recovery.list_drafts")
           (emacs-os-notify "Recovery" "Some text was not saved last time" "Look for Recovery in Search (Ctrl+K)." 'warning))))
     (when (emacs-os-daemon-ready-p) (emacs-os-session-apply-policy))
+    ;; A program that does not hand over its clipboard must not hold up this one.
+    (when (boundp 'pgtk-selection-timeout) (setq pgtk-selection-timeout 10000))
     ;; A program that macOS starts from a terminal does not get the keyboard by itself.
     (when (eq window-system 'ns) (select-frame-set-input-focus (selected-frame)))
     (redisplay t)

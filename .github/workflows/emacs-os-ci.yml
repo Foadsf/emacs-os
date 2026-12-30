@@ -41,9 +41,11 @@ jobs:
             libgnutls28-dev libncurses-dev libsqlite3-dev \
             libxml2-dev libgtk-3-dev \
             libpng-dev libjpeg-dev libtiff-dev libwebp-dev \
-            librsvg2-dev libharfbuzz-dev liblcms2-dev zlib1g-dev
+            librsvg2-dev libharfbuzz-dev liblcms2-dev zlib1g-dev \
+            libglib2.0-dev-bin libgtk-3-common ncurses-base musl-tools
+          rustup target add x86_64-unknown-linux-musl
       - name: Build Rust Daemon
-        run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon
+        run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon --target x86_64-unknown-linux-musl
       - name: Configure and Build Emacs OS
         run: |
           ./autogen.sh autoconf
@@ -56,17 +58,37 @@ jobs:
       - name: Verify --print-version and ERT Suite
         run: |
           ./dist/prefix/bin/emacs --print-version
-          EMACS_OS_DAEMON_BIN="$PWD/emacs-os/target/release/emacs-os-daemon" \
+          EMACS_OS_DAEMON_BIN="$PWD/emacs-os/target/x86_64-unknown-linux-musl/release/emacs-os-daemon" \
             ./dist/prefix/bin/emacs -Q --batch -l emacs-os/tests/emacs-os-tests.el -f ert-run-tests-batch-and-exit
       - name: Package Single-File Monolith and Bare-PATH Portability Test
         run: |
           python3 emacs-os/scripts/package_monolith.py \
             --prefix "$PWD/dist/prefix" \
-            --daemon "$PWD/emacs-os/target/release/emacs-os-daemon" \
+            --daemon "$PWD/emacs-os/target/x86_64-unknown-linux-musl/release/emacs-os-daemon" \
+            --target x86_64-unknown-linux-musl \
             --output "$PWD/dist/emacs-os-linux-x86_64"
           ./dist/emacs-os-linux-x86_64 --print-version
           ./dist/emacs-os-linux-x86_64 --selftest
           python3 emacs-os/tests/test_portable_monolith.py ./dist/emacs-os-linux-x86_64
+          sh emacs-os/tests/linux_distros.sh ./dist/emacs-os-linux-x86_64
+      - name: Window and Terminal
+        run: |
+          sudo apt-get install -y --no-install-recommends imagemagick xvfb xauth xclip weston
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          xvfb-run -a -s "-screen 0 1280x800x24" python3 emacs-os/tests/screens.py ./dist/emacs-os-linux-x86_64 screens
+          xvfb-run -a -s "-screen 0 1280x800x24" python3 emacs-os/tests/x11_clipboard.py ./dist/emacs-os-linux-x86_64
+          xvfb-run -a -s "-screen 0 1280x800x24" sh -c '
+            weston --backend=x11-backend.so --width=1280 --height=800 --socket=wayland-test --idle-time=0 >/dev/null 2>&1 &
+            sleep 4
+            WAYLAND_DISPLAY=wayland-test python3 emacs-os/tests/screens.py ./dist/emacs-os-linux-x86_64 screens/wayland'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens-linux
+          path: |
+            screens
+            dist/emacs-os-linux-x86_64
+          retention-days: 7
 
   macos-cross-compile-check:
     name: Cross-Compile macOS Universal 2 on Linux (Zig + cargo-zigbuild + rcodesign)

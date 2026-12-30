@@ -21,9 +21,9 @@ pub fn evaluate(raw: &str) -> Result<CalcResult, String> {
         return Ok(conv);
     }
 
-    let (normalized, note) = normalize_numbers(input);
+    let (normalized, note) = normalize_numbers(&input.replace(['×', '·'], "*").replace('÷', "/").replace('−', "-"));
     let tokens = tokenize(&normalized)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, depth: 0 };
     let val = parser.parse_expr()?;
     if parser.pos < parser.tokens.len() {
         return Err(format!("Unexpected token at position {}", parser.pos));
@@ -40,13 +40,25 @@ pub fn evaluate(raw: &str) -> Result<CalcResult, String> {
     })
 }
 
+/// Twelve significant digits hide the rounding of binary numbers (0.1 + 0.2 is
+/// 0.3), and very small and very large results keep theirs instead of becoming 0.
 fn format_number(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-11 && v.abs() < 1e15 {
-        format!("{}", v.round() as i64)
-    } else {
-        let s = format!("{:.10}", v);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    if v == 0.0 {
+        return "0".to_string();
     }
+    if v == v.trunc() && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.to_string() };
+    let scientific = format!("{:.11e}", v);
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    if !(-6..15).contains(&exponent) {
+        return format!("{}e{}", trim(mantissa), exponent);
+    }
+    // Large numbers keep up to three decimals, as far as the format is exact.
+    let decimals = (11 - exponent).max((14 - exponent).min(3)).max(0) as usize;
+    trim(&format!("{:.*}", decimals, v))
 }
 
 /// Distinguish thousand separators (`1,250`) from decimal commas (`1,25`).
@@ -167,8 +179,8 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
         match c {
             '+' => toks.push(Tok::Plus),
             '-' => toks.push(Tok::Minus),
-            '*' | '×' => toks.push(Tok::Star),
-            '/' | '÷' => toks.push(Tok::Slash),
+            '*' => toks.push(Tok::Star),
+            '/' => toks.push(Tok::Slash),
             '^' => toks.push(Tok::Caret),
             '%' => toks.push(Tok::Percent),
             '(' => toks.push(Tok::LParen),
@@ -183,7 +195,11 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
+
+/// Each level needs stack, and a full stack ends the whole service.
+const MAX_DEPTH: usize = 200;
 
 impl Parser {
     fn peek(&self) -> Option<&Tok> {
@@ -240,27 +256,33 @@ impl Parser {
         }
         Ok(left)
     }
+    /// A sign applies to the whole power: -2^2 is -4.  The exponent has its own: 2^-1.
     fn parse_power(&mut self) -> Result<f64, String> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Tok::Caret)) {
-            self.next();
-            let exp = self.parse_power()?;
-            return Ok(base.powf(exp));
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err("The expression is nested too deeply".to_string());
         }
-        Ok(base)
-    }
-    fn parse_unary(&mut self) -> Result<f64, String> {
-        match self.peek() {
+        let value = match self.peek() {
             Some(Tok::Plus) => {
                 self.next();
-                self.parse_unary()
+                self.parse_power()?
             }
             Some(Tok::Minus) => {
                 self.next();
-                Ok(-self.parse_unary()?)
+                -self.parse_power()?
             }
-            _ => self.parse_primary(),
-        }
+            _ => {
+                let base = self.parse_primary()?;
+                if matches!(self.peek(), Some(Tok::Caret)) {
+                    self.next();
+                    base.powf(self.parse_power()?)
+                } else {
+                    base
+                }
+            }
+        };
+        self.depth -= 1;
+        Ok(value)
     }
     fn parse_primary(&mut self) -> Result<f64, String> {
         match self.next() {
@@ -307,7 +329,7 @@ impl Parser {
 }
 
 fn try_unit_conversion(input: &str) -> Result<Option<CalcResult>, String> {
-    let lower = input.to_lowercase();
+    let lower = input.to_ascii_lowercase(); // keeps the positions of the characters
     let sep = if lower.contains(" to ") {
         " to "
     } else if lower.contains(" in ") {
@@ -393,6 +415,10 @@ fn convert_temperature(v: f64, from: &str, to: &str) -> Option<f64> {
 }
 
 fn unit_factor(u: &str) -> Option<(&'static str, f64)> {
+    // The one pair of units here that differs only in case: milli and mega.
+    if u.trim() == "mPa" {
+        return Some(("pressure", 1e-3));
+    }
     match u.trim().to_lowercase().as_str() {
         // Length (base: m)
         "nm" => Some(("length", 1e-9)),
@@ -475,5 +501,61 @@ mod tests {
 
         let temp = evaluate("100 C to F").unwrap();
         assert!((temp.value - 212.0).abs() < 1e-9);
+    }
+
+    fn shown(expression: &str) -> String {
+        evaluate(expression).unwrap_or_else(|e| panic!("{}: {}", expression, e)).formatted
+    }
+
+    #[test]
+    fn test_results_keep_their_digits() {
+        for (expression, result) in [
+            ("0.1 + 0.2", "0.3"),
+            ("100.1 - 100", "0.1"),
+            ("1 / 3", "0.333333333333"),
+            ("2 / 3 * 1e-9", "6.66666666667e-10"),
+            ("1 nm to km", "1e-12 km"),
+            ("1.23456 nm to m", "1.23456e-9 m"),
+            ("0.00025 * 1", "0.00025"),
+            ("1234567.891 * 1", "1234567.891"),
+            ("123456789012.345 * 1", "123456789012.345"),
+            ("999999999999999 * 1", "999999999999999"),
+            ("10^20", "1e20"),
+            ("5 - 5", "0"),
+            ("-0.5 * 3", "-1.5"),
+        ] {
+            assert_eq!(shown(expression), result, "{}", expression);
+        }
+    }
+
+    #[test]
+    fn test_signs_powers_and_typographic_operators() {
+        for (expression, result) in [
+            ("-2^2", "-4"),
+            ("(-2)^2", "4"),
+            ("2^-1", "0.5"),
+            ("2^3^2", "512"),
+            ("3 - -2", "5"),
+            ("6 × 7 ÷ 2", "21"),
+            ("5 − 3", "2"),
+        ] {
+            assert_eq!(shown(expression), result, "{}", expression);
+        }
+    }
+
+    #[test]
+    fn test_milli_and_mega_differ() {
+        assert_eq!(shown("1 mPa to Pa"), "0.001 Pa");
+        assert_eq!(shown("1 MPa to Pa"), "1000000 Pa");
+        assert_eq!(shown("1 MPa to bar"), "10 bar");
+    }
+
+    #[test]
+    fn test_hostile_input_is_refused_and_does_not_end_the_service() {
+        for part in ["(", "-", "2^", "sin("] {
+            assert!(evaluate(&part.repeat(100_000)).is_err());
+        }
+        assert!(evaluate(&format!("{}1{}", "(".repeat(100), ")".repeat(100))).is_ok());
+        assert!(evaluate("İ 5 m to cm").is_err());
     }
 }

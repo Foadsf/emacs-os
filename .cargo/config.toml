@@ -1,0 +1,7 @@
+# A clean Windows has no vcruntime140.dll: link the C runtime into our programs.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard=yes"]
+
+# Static programs with a random load address on 64-bit ARM too.
+[target.aarch64-unknown-linux-musl]
+linker = "emacs-os/scripts/static-pie-cc.sh"
