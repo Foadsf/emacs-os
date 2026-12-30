@@ -4,7 +4,7 @@ param([Parameter(Mandatory)] [string] $Exe)
 $Exe = (Resolve-Path $Exe).Path
 $bad = 0
 foreach ($mode in 'gui', 'tui') {
-    $dir = Join-Path ([IO.Path]::GetTempPath()) "emacs-os-$mode-$PID"
+    $dir = Join-Path ([IO.Path]::GetTempPath()) "emacs-os-$mode-$(New-Guid)"
     New-Item -ItemType Directory $dir | Out-Null
     $report = "$dir\report.txt"
     @"
