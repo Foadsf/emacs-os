@@ -28,9 +28,14 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "atimer.h"
 #include "blockinput.h"
 
-/* This file deliberately does not implement INCR, since it adds a
-   bunch of extra code for no real gain, as PGTK isn't supposed to
-   support X11 anyway.  */
+/* Emacs OS has one Linux build for Wayland and X.  On X, programs send
+   large selections in pieces (INCR); this file can receive them.  It
+   does not send them: whatever fits into one request goes out whole,
+   and a larger selection is declined.  */
+
+/* The largest selection to send on X, in bytes.  A request of more than
+   16 MiB is a protocol error, for which GDK ends the program.  */
+#define PGTK_X11_MAX_SELECTION (15 * 1024 * 1024)
 
 /* Advance declaration of structs.  */
 struct selection_data;
@@ -40,10 +45,8 @@ static void pgtk_decline_selection_request (struct selection_input_event *);
 static bool pgtk_convert_selection (Lisp_Object, Lisp_Object, GdkAtom, bool,
 				    struct pgtk_display_info *);
 static bool waiting_for_other_props_on_window (GdkDisplay *, GdkWindow *);
-#if 0
 static struct prop_location *expect_property_change (GdkDisplay *, GdkWindow *,
                                                      GdkAtom, int);
-#endif
 static void unexpect_property_change (struct prop_location *);
 static void wait_for_property_change (struct prop_location *);
 static Lisp_Object pgtk_get_window_property_as_lisp_data (struct pgtk_display_info *,
@@ -56,6 +59,14 @@ static void lisp_data_to_selection_data (struct pgtk_display_info *, Lisp_Object
 					 struct selection_data *);
 static Lisp_Object pgtk_get_local_selection (Lisp_Object, Lisp_Object,
 					     bool, struct pgtk_display_info *);
+
+/* True if DISPLAY is an X display.  See pgtk_display_x_warning.  */
+
+static bool
+pgtk_display_is_x11 (GdkDisplay *display)
+{
+  return !strcmp (G_OBJECT_TYPE_NAME (display), "GdkX11Display");
+}
 
 /* From a Lisp_Object, return a suitable frame for selection
    operations.  OBJECT may be a frame, a terminal object, or nil
@@ -425,11 +436,7 @@ struct prop_location
   struct prop_location *next;
 };
 
-#if 0
-
 static int prop_location_identifier;
-
-#endif
 
 static Lisp_Object property_change_reply;
 
@@ -716,6 +723,16 @@ pgtk_convert_selection (Lisp_Object selection_symbol,
   cs->next = frame->converted_selections;
   frame->converted_selections = cs;
   lisp_data_to_selection_data (dpyinfo, lisp_selection, cs);
+
+  if (pgtk_display_is_x11 (dpyinfo->display)
+      && cs->size > PGTK_X11_MAX_SELECTION / (cs->format >> 3))
+    {
+      AUTO_STRING (format, "This text is too large for other programs");
+      CALLN (Fmessage, format);
+      cs->property = GDK_NONE;
+      return false;
+    }
+
   return true;
 }
 
@@ -860,11 +877,6 @@ waiting_for_other_props_on_window (GdkDisplay *display, GdkWindow *window)
    The return value is a number that uniquely identifies
    this awaited property change.  */
 
-/* Currently unused -- uncomment later if we decide to implement INCR
-   transfer for X.  */
-
-#if 0
-
 static struct prop_location *
 expect_property_change (GdkDisplay *display, GdkWindow *window,
                         GdkAtom property, int state)
@@ -880,8 +892,6 @@ expect_property_change (GdkDisplay *display, GdkWindow *window,
   property_change_wait_list = pl;
   return pl;
 }
-
-#endif
 
 /* Delete an entry from the list of property changes we are waiting for.
    IDENTIFIER is the number that uniquely identifies the entry.  */
@@ -1180,6 +1190,82 @@ pgtk_get_window_property (GdkWindow *window, unsigned char **data_ret,
   *actual_type_ret = actual_type;
 }
 
+/* Receive the pieces of a large selection on X.  The owner has put a
+   value of type INCR on the property of WINDOW that GDK uses for
+   selections.  Deleting it asks for the next piece, and a piece without
+   data is the last one.  Return the data, which the caller frees with
+   xfree, and set *BYTES_RET, *TYPE_RET and *FORMAT_RET.  */
+
+static unsigned char *
+pgtk_receive_incremental_selection (struct pgtk_display_info *dpyinfo,
+				    GdkWindow *window, ptrdiff_t *bytes_ret,
+				    GdkAtom *type_ret, int *format_ret)
+{
+  GdkDisplay *display = dpyinfo->display;
+  GdkAtom property = gdk_atom_intern_static_string ("GDK_SELECTION");
+  ptrdiff_t allocated = 1, used = 0;
+  unsigned char *data = xmalloc (allocated);
+  specpdl_ref count = SPECPDL_INDEX ();
+
+  record_unwind_protect_ptr (xfree, data);
+
+  block_input ();
+  gdk_window_set_events (window, (gdk_window_get_events (window)
+				  | GDK_PROPERTY_CHANGE_MASK));
+
+  while (true)
+    {
+      struct prop_location *wait_object;
+      unsigned char *piece;
+      ptrdiff_t bytes;
+      unsigned long size;
+      GdkAtom type;
+      int format;
+
+      /* Input is blocked here.  Expect the next piece before asking for
+	 it.  */
+      wait_object = expect_property_change (display, window, property,
+					    GDK_PROPERTY_NEW_VALUE);
+      set_property_change_object (wait_object);
+      gdk_property_delete (window, property);
+      gdk_display_flush (display);
+      unblock_input ();
+
+      wait_for_property_change (wait_object);
+
+      block_input ();
+      pgtk_get_window_property (window, &piece, &bytes, &type, &format, &size);
+
+      if (!piece || bytes == 0)
+	{
+	  xfree (piece);
+	  break;
+	}
+
+      if (allocated - used < bytes)
+	{
+	  data = xpalloc (data, &allocated, bytes - (allocated - used), -1, 1);
+	  set_unwind_protect_ptr (count, xfree, data);
+	}
+
+      memcpy (data + used, piece, bytes);
+      used += bytes;
+      *type_ret = type;
+      *format_ret = format;
+      xfree (piece);
+    }
+
+  gdk_property_delete (window, property);
+  unblock_input ();
+
+  /* Keep DATA, but drop its protection.  */
+  clear_unwind_protect (count);
+  unbind_to (count, Qnil);
+
+  *bytes_ret = used;
+  return data;
+}
+
 static Lisp_Object
 pgtk_get_window_property_as_lisp_data (struct pgtk_display_info *dpyinfo,
 				       GdkWindow *window, GdkAtom property,
@@ -1224,6 +1310,16 @@ pgtk_get_window_property_as_lisp_data (struct pgtk_display_info *dpyinfo,
 
   if (!for_multiple && property != GDK_NONE)
     gdk_property_delete (window, property);
+
+  if (!for_multiple && pgtk_display_is_x11 (display)
+      && actual_type == gdk_atom_intern_static_string ("INCR"))
+    {
+      xfree (data);
+      actual_type = GDK_SELECTION_TYPE_STRING;
+      actual_format = 8;
+      data = pgtk_receive_incremental_selection (dpyinfo, window, &bytes,
+						 &actual_type, &actual_format);
+    }
 
   /* It's been read.  Now convert it to a lisp object in some semi-rational
      manner.  */

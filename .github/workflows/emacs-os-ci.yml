@@ -73,8 +73,14 @@ jobs:
           sh emacs-os/tests/linux_distros.sh ./dist/emacs-os-linux-x86_64
       - name: Window and Terminal
         run: |
-          { command -v import && command -v xvfb-run; } || sudo apt-get install -y --no-install-recommends imagemagick xvfb
+          sudo apt-get install -y --no-install-recommends imagemagick xvfb xauth xclip weston
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
           xvfb-run -a -s "-screen 0 1280x800x24" python3 emacs-os/tests/screens.py ./dist/emacs-os-linux-x86_64 screens
+          xvfb-run -a -s "-screen 0 1280x800x24" python3 emacs-os/tests/x11_clipboard.py ./dist/emacs-os-linux-x86_64
+          xvfb-run -a -s "-screen 0 1280x800x24" sh -c '
+            weston --backend=x11-backend.so --width=1280 --height=800 --socket=wayland-test --idle-time=0 >/dev/null 2>&1 &
+            sleep 4
+            WAYLAND_DISPLAY=wayland-test python3 emacs-os/tests/screens.py ./dist/emacs-os-linux-x86_64 screens/wayland'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

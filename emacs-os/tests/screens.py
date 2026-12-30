@@ -30,7 +30,7 @@ def window(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
     shots = "".join(f'({cmd}) (sit-for 1.5) (call-process {SHOOT} "{out / view}.png")'
                     for view, cmd in VIEWS.items())
     body = (f'(let ((home (buffer-name (window-buffer (selected-window)))) (focus (frame-focus-state))) {shots}'
-            '(format "STARTED system=%s window=%s buffer=%s size=%sx%s font=%s focus=%s" system-type window-system home '
+            '(format "STARTED system=%s window=%s display=%s buffer=%s size=%sx%s font=%s focus=%s" system-type window-system (frame-parameter nil (quote display)) home '
             '(frame-pixel-width) (frame-pixel-height) (face-attribute (quote default) :family) focus))')
     p = subprocess.Popen([exe, "--gui", "--eval", lisp(report, body)], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -41,7 +41,7 @@ def window(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
         log, _ = p.communicate()
     text = report.read_text() if report.is_file() else "NO REPORT"
     print("WINDOW:", text, "\n", log)
-    return text.startswith("STARTED") and ("window=ns" in text and "focus=t" in text if MAC else "window=pgtk" in text) and "Emacs OS Home" in text
+    return text.startswith("STARTED") and ("window=ns" in text and "focus=t" in text if MAC else f"window=pgtk display={env.get('WAYLAND_DISPLAY') or env.get('DISPLAY')}" in text) and "Emacs OS Home" in text
 
 
 def terminal(exe: str, out: pathlib.Path, env: dict[str, str]) -> bool:
@@ -77,7 +77,7 @@ def main() -> int:
     exe, out = str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(sys.argv[2]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "LANG": "en_US.UTF-8", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-    env.update({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if k in os.environ})
+    env.update({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR") if k in os.environ})
     ok = []
     for run in (window, terminal):
         with tempfile.TemporaryDirectory(prefix="emacs-os-screens-") as data:
