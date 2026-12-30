@@ -7,11 +7,11 @@
 
 (require 'cl-lib)
 (require 'eww)
-(require 'shell)
 (require 'term)
 (require 'emacs-os-theme)
 (require 'emacs-os-ui)
 (require 'emacs-os-client)
+(require 'emacs-os-console)
 (require 'emacs-os-state)
 (require 'emacs-os-notifications)
 (require 'emacs-os-workspaces)
@@ -477,9 +477,24 @@
 ;; Terminal
 ;; ---------------------------------------------------------------------------
 
-(defvar explicit-pwsh.exe-args)
-(defvar comint-process-echoes)
-(defvar explicit-powershell.exe-args)
+(defun emacs-os-terminal-escape ()
+  "Send the Escape key to the program in the terminal."
+  (interactive)
+  (term-send-raw-string "\e"))
+
+;; Escape would run `emacs-os-smart-escape', but `vim' and others need it.  F1 and F11 stay with Emacs OS.
+(keymap-set term-raw-map "<escape>" #'emacs-os-terminal-escape)
+(dolist (n '(2 3 4 5 6 7 8 9 10 12))
+  (keymap-set term-raw-map (format "<f%d>" n) #'term-send-function-key))
+
+(defun emacs-os-terminal--windows-shell ()
+  "Return the shell to run on Windows, with its arguments."
+  (let ((shell (or (executable-find "pwsh") (executable-find "powershell"))))
+    (if shell
+        ;; Programs that print bytes, like `git', print UTF-8.
+        (list shell "-NoLogo" "-NoExit" "-Command"
+              "[Console]::OutputEncoding=[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)")
+      (list (or (executable-find "cmd") "cmd.exe") "/K" "chcp 65001>nul"))))
 
 (defun emacs-os-terminal-open ()
   "Open a terminal in the workspace."
@@ -491,27 +506,18 @@
       (select-window (emacs-os-ui-main-window))
       (emacs-os-ui--close-companion (selected-window))
       (if (eq system-type 'windows-nt)
-          (let* ((shell (or (executable-find "pwsh") (executable-find "powershell") (executable-find "cmd")))
-                 (explicit-shell-file-name shell)
-                 (coding-system-for-read 'utf-8)
-                 (coding-system-for-write 'utf-8-unix)
-                 (display-buffer-overriding-action '(display-buffer-same-window))
-                 ;; Without a console the shell has to be told to use UTF-8.
-                 ;; Profiles are written for a console; many end the shell
-                 ;; or fail when it reads from a pipe.
-                 (args '("-NoLogo" "-NoProfile" "-NoExit" "-Command"
-                         "[Console]::OutputEncoding=[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)"))
-                 (explicit-pwsh.exe-args args)
-                 (explicit-powershell.exe-args args))
-            (ignore explicit-pwsh.exe-args explicit-powershell.exe-args)
-            (shell name)
-            ;; PowerShell repeats what it reads.
-            (setq-local comint-process-echoes (and (string-match-p "p\\(wsh\\|owershell\\)" shell) t)))
+          (progn
+            (switch-to-buffer name nil t)
+            (setq default-directory (emacs-os-workspace-root))
+            (set-window-margins nil 1 1)
+            (apply #'emacs-os-console-start (emacs-os-terminal--windows-shell)))
         (let ((shell (or (getenv "SHELL") (executable-find "bash") "/bin/sh")))
           (set-buffer (make-term "Emacs OS Terminal" shell))
           (term-mode)
           (term-char-mode)
           (switch-to-buffer (current-buffer) nil t)))
+      ;; The first line of the screen belongs to the top of the window, the last one to its end.
+      (setq-local scroll-margin 0)
       (set-window-margins nil 1 1)
       (when (fboundp 'emacs-os-sidebar-refresh) (emacs-os-sidebar-refresh)))))
 

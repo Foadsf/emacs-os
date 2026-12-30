@@ -75,6 +75,8 @@ Transport: HTTP/1.1 `POST /rpc` on `127.0.0.1:<ephemeral_port>` (strict `Host` h
 
 End: with `--parent-pid <pid>` the daemon ends when its standard input or the parent Emacs ends. It then closes the web windows and wipes their temporary profile.
 
+Console: on Windows, `emacs-os-daemon --console COLUMNS ROWS PROGRAM [ARGUMENT...]` is a process of its own for each terminal. It runs the program in a pseudoconsole, connects that to its standard input and output, and rewrites the output into the control sequences that `term.el` knows (`daemon/src/console.rs`, `lisp/emacs-os/emacs-os-console.el`). `ESC [ 8 ; ROWS ; COLUMNS t` in its input sets the size. The console and everything in it ends with the program, with the input, or with this process.
+
 Core RPC Methods:
 
 | Namespace | Methods | Error Contract |
