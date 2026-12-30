@@ -372,6 +372,8 @@ def collect_linux_web(stage: pathlib.Path) -> None:
     # These two hold paths of the host; the window runs where the relative ones exist.
     patched = {n: web / n for n in needed if n.startswith(("libwebkit2gtk-4.1.so", "libgnutls.so"))}
     for name, src in needed.items():
+        if name.startswith("libEGL.so"):
+            continue  # see no_egl.c
         dst = patched.get(name, lib / name)
         if not dst.exists():
             shutil.copy2(src, dst)
@@ -381,6 +383,8 @@ def collect_linux_web(stage: pathlib.Path) -> None:
             replace_path(dst, str(webkit), "lib/web/exec")
         else:
             replace_path(dst, "/etc/ssl/certs/ca-certificates.crt", "ca.crt")
+    subprocess.check_call(["gcc", "-O2", "-Wall", "-fPIC", "-fvisibility=hidden", "-shared", "-s", "-Wl,-soname,libEGL.so.1",
+                           str(source / "no_egl.c"), "-o", str(web / "libEGL.so.1")])
     copy_licences([*needed.values(), *programs, tls], stage)
     size = sum(p.stat().st_size for p in web.rglob("*") if p.is_file())
     print(f"Bundled WebKitGTK {' '.join(pkg_config('--modversion'))} with {len(needed)} libraries ({size / 1e6:.0f} MB in lib/web)")
