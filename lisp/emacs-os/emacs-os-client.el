@@ -169,13 +169,14 @@ workspace is locked."
          (deadline (+ (float-time) emacs-os-rpc-timeout)))
     (unwind-protect
         (progn
-          ;; Only this process: nothing else may run in the middle of a
-          ;; command that is rendering.
+          ;; Only this process, and with a number no timers either: nothing else
+          ;; may run in the middle of a view that is being filled, or it is
+          ;; filled a second time inside the first.
           (while (and (not (emacs-os-rpc--complete-p buf))
                       (process-live-p proc)
                       (< (float-time) deadline))
-            (accept-process-output proc 0.05 nil t))
-          (accept-process-output proc 0 nil t)
+            (accept-process-output proc 0.05 nil 1))
+          (accept-process-output proc 0 nil 1)
           (emacs-os-rpc--result buf))
       (delete-process proc)
       (kill-buffer buf))))

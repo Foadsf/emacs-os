@@ -41,6 +41,18 @@
   "Return the button that adds a desktop."
   '((add-tab menu-item " + " emacs-os-new-workspace :help "New desktop")))
 
+(defun emacs-os--align-right ()
+  "Return the space that moves the clock to the right edge of the top bar."
+  (let* ((tab-bar-format (cons 'tab-bar-format-align-right (cdr (memq 'emacs-os--align-right tab-bar-format))))
+         (item (car (tab-bar-format-align-right))))
+    ;; Emacs draws the bar again when its text changed, and does not look at
+    ;; text properties.  In a terminal, where the space has a fixed end, the
+    ;; clock would keep its place after a change of the width.
+    (unless (display-graphic-p)
+      (setf (nth 2 item)
+            (propertize (number-to-string (frame-width)) 'display (get-text-property 0 'display (nth 2 item)))))
+    (list item)))
+
 (defun emacs-os-workspaces-init ()
   "Set up the top bar with the desktops, and the status line."
   (winner-mode 1)
@@ -51,7 +63,7 @@
         tab-bar-format '(tab-bar-format-tabs
                          tab-bar-separator
                          emacs-os--new-desktop-button
-                         tab-bar-format-align-right
+                         emacs-os--align-right
                          emacs-os--iso-week-clock))
   (tab-bar-mode 1)
   (tab-bar-rename-tab "Home")

@@ -50,6 +50,14 @@
 (defun emacs-os-start ()
   "Start the shell in this frame."
   (interactive)
+  ;; Neither the empty buffer of Emacs nor its greeting is shown on the way.
+  (advice-add 'display-startup-echo-area-message :override #'ignore)
+  (let ((inhibit-redisplay t)) (emacs-os--start))
+  (redisplay t)
+  (message nil))
+
+(defun emacs-os--start ()
+  "Set up the shell and open Home, or the lock screen."
   (unless emacs-os-booted
     (setq emacs-os-booted t
           emacs-os-focus-assist (emacs-os-state-get 'do-not-disturb))
@@ -74,10 +82,7 @@
     ;; A program that does not hand over its clipboard must not hold up this one.
     (when (boundp 'pgtk-selection-timeout) (setq pgtk-selection-timeout 10000))
     ;; A program that macOS starts from a terminal does not get the keyboard by itself.
-    (when (eq window-system 'ns) (select-frame-set-input-focus (selected-frame)))
-    (redisplay t)
-    ;; Instead of the greeting of Emacs.
-    (message nil)))
+    (when (eq window-system 'ns) (select-frame-set-input-focus (selected-frame)))))
 
 (provide 'emacs-os-boot)
 ;;; emacs-os-boot.el ends here

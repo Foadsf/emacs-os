@@ -67,8 +67,9 @@
   "Return the names of the buffers in the windows of this frame."
   (mapcar (lambda (w) (buffer-name (window-buffer w))) (window-list nil 'nomini)))
 
-(defun emacs-os-sidebar--insert-item (item active compact)
-  "Insert ITEM, highlighted if ACTIVE, with its label unless COMPACT."
+(defun emacs-os-sidebar--insert-item (item active compact low)
+  "Insert ITEM, highlighted if ACTIVE, with its label unless COMPACT.
+LOW means to save height."
   (pcase-let* ((`(,label ,icon ,_ ,command) item)
                (start (point)))
     (insert (if (display-graphic-p)
@@ -82,7 +83,7 @@
                       'action (lambda (_)
                                 (select-window (emacs-os-ui-main-window))
                                 (emacs-os-ui-run command)))
-    (insert (if (display-graphic-p) (propertize "\n" 'line-spacing (if compact 9 5)) "\n"))
+    (insert (if (display-graphic-p) (propertize "\n" 'line-spacing (cond (low 1) (compact 9) (t 5))) "\n"))
     (put-text-property start (point) 'emacs-os-item item)
     (put-text-property start (point) 'emacs-os-id label)
     (add-face-text-property start (point)
@@ -95,12 +96,13 @@
          (shown (emacs-os-sidebar--active-buffers))
          (session (emacs-os-rpc-safe "session.status"))
          (account (alist-get 'account (alist-get 'active session)))
-         ;; Without the section titles everything fits on a small screen.
-         (titles (and (not compact)
-                      (> (/ (window-body-height (emacs-os-ui--window) t) (emacs-os-ui-factor))
-                         (if (display-graphic-p) 640 30)))))
-    (insert (if (display-graphic-p) "\n" ""))
-    (unless compact
+         (height (/ (window-body-height (emacs-os-ui--window) t) (emacs-os-ui-factor)))
+         ;; Without the section titles everything fits on a small screen, and
+         ;; without the name and wide lines in a low window too.
+         (titles (and (not compact) (> height (if (display-graphic-p) 640 30))))
+         (low (< height (cond ((not (display-graphic-p)) 22) (compact 560) (t 450)))))
+    (insert (if (and (display-graphic-p) (not low)) "\n" ""))
+    (unless (or compact low)
       (insert (if (display-graphic-p) (propertize " " 'display `(space :width (,(emacs-os-ui-px 6)))) " ")
               (propertize "Emacs OS" 'face `(:weight semi-bold :height ,(if (display-graphic-p) 1.2 1.0)
                                              :foreground ,(emacs-os-color 'amber)))
@@ -112,8 +114,8 @@
                             'face `(:inherit emacs-os-muted-face :height ,(if (display-graphic-p) 0.85 1.0)))
                 "\n"))
       (dolist (item (cdr section))
-        (emacs-os-sidebar--insert-item item (member (nth 2 item) shown) compact))
-      (when (or titles compact) (insert (propertize "\n" 'face '(:height 0.5)))))
+        (emacs-os-sidebar--insert-item item (member (nth 2 item) shown) compact low))
+      (when (or titles (and compact (not low))) (insert (propertize "\n" 'face '(:height 0.5)))))
     (unless compact
       (when (member (alist-get 'state emacs-os-music-status) '("playing" "paused"))
         (insert " " (emacs-os-ui-button
