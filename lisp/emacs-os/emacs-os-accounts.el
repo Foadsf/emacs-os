@@ -218,7 +218,10 @@
           (emacs-os-auth--start-poller (alist-get 'flow_id emacs-os-auth--active-flow) remember))
       (emacs-os-rpc-error
        (if (not (equal provider "google"))
-           (emacs-os-notify "Accounts" "Sign-in did not start" (emacs-os-error-text err) 'error)
+           ;; Linux may have no program for the sign-in page.  A code needs none.
+           (if (eq system-type 'gnu/linux)
+               (emacs-os-oauth-login-device provider)
+             (emacs-os-notify "Accounts" "Sign-in did not start" (emacs-os-error-text err) 'error))
          ;; Without a client ID, Google still offers its web pages.
          (let ((email (or hint (emacs-os-ui-read "Google address: ") (user-error "No address given"))))
            (setq emacs-os-auth--google-webview

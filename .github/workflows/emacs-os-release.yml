@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.6.2)"
+        description: "Release tag (e.g. v0.6.3)"
         required: true
-        default: "v0.6.2"
+        default: "v0.6.3"
 
 permissions:
   contents: write
@@ -149,6 +149,8 @@ jobs:
           & $out --print-version
           & $out --selftest
           python emacs-os/tests/test_portable_monolith.py $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./emacs-os/tests/windows_window.ps1 $out
       - uses: actions/upload-artifact@v4
         with:
           name: emacs-os-windows-${{ matrix.arch }}
