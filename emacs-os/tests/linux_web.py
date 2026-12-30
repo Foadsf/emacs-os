@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Open web pages with the bundled engine on systems that have none: linux_web.py EXE|RUNTIME OUT_DIR [IMAGE...]
 
-Needs docker, sudo, openssl, ImageMagick and an X server without access control (xvfb-run -s "-ac ...").
+Needs docker, sudo, openssl, xdotool, ImageMagick and an X server without access control (xvfb-run -s "-ac ...").
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable
 
 PAGE = b"""<!doctype html><meta charset=utf-8><title>loading</title>
@@ -33,7 +34,15 @@ PAGE = b"""<!doctype html><meta charset=utf-8><title>loading</title>
 })().catch(e => document.title = "failed " + e);
 </script>"""
 
+FORM = b"""<!doctype html><meta charset=utf-8><title>loading</title><body style="background:#fff">
+<input id=i style="position:fixed;left:50px;top:50px;width:600px;height:60px;font-size:30px"><script>
+i.oninput = () => document.title = "typed=" + encodeURI(i.value);
+i.onfocus = () => document.title = "focus";
+document.title = "form ready";</script>"""
+
 IMAGES = ("ubuntu:22.04", "debian:12", "fedora:latest", "almalinux:9", "opensuse/leap:15.6", "archlinux:latest", "alpine:latest")
+
+TYPED = "someone.é@example.org"
 
 PROBE = r"""
 #include <arpa/inet.h>
@@ -60,7 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self.reply(PAGE, "text/html")
+        self.reply(FORM if "form" in self.path else PAGE, "text/html")
 
     def do_POST(self) -> None:
         self.reply(self.rfile.read(int(self.headers["Content-Length"])), "text/plain")
@@ -91,7 +100,7 @@ def pages(run: list[str], url: str, bad_url: str, shot: pathlib.Path, stop: Call
         print(f"      {time.time() - start:4.1f} s  {title or 'NOT ' + pattern}", flush=True)
         return title
 
-    title = window(url, r"echo=|failed")
+    title = window(url + "?first", r"echo=|failed")
     ok["scripts, storage and requests"] = "drawn=238 visits=1 stored=kept hash=32 echo=sent" in title
     time.sleep(1.5)
     subprocess.run(["import", "-window", "root", str(shot)])
@@ -102,6 +111,19 @@ def pages(run: list[str], url: str, bad_url: str, shot: pathlib.Path, stop: Call
     seen = len(log.read_text(errors="replace"))
     stop("?second")
     ok["a window ends with its program"] = wait(r"^windows 1$", seen, 10) != ""
+    seen = len(log.read_text(errors="replace"))
+    stop("/?first")
+    wait(r"^windows 0$", seen, 10)
+    window(url + "?form", r"form ready")
+    time.sleep(1)
+    subprocess.run(["xdotool", "mousemove", "300", "110", "click", "1"])  # the window is at 40,30
+    time.sleep(0.5)
+    seen = len(log.read_text(errors="replace"))
+    subprocess.run(["xdotool", "type", "--delay", "40", TYPED])
+    ok["typing arrives"] = wait("typed=" + re.escape(urllib.parse.quote(TYPED, safe="@")) + "$", seen, 10) != ""
+    if not ok["typing arrives"]:
+        subprocess.run(["import", "-window", "root", str(shot.with_suffix(".typing.png"))])
+        print("      typed:", log.read_text(errors="replace")[seen:].splitlines()[-3:], subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True))
     ok["https"] = any(window(f"https://{host}/", rf"{host} . .*{word}") for host, word in (("example.com", "Example Domain"), ("www.debian.org", "Debian")))
     ok["bad certificates are refused"] = bool(window(bad_url, r"certificate of this site is not valid"))
     return ok

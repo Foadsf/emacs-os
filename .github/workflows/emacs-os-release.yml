@@ -39,7 +39,7 @@ jobs:
             libpng-dev libjpeg-dev libtiff-dev libwebp-dev \
             librsvg2-dev libharfbuzz-dev liblcms2-dev zlib1g-dev \
             libglib2.0-dev-bin libgtk-3-common ncurses-base musl-tools \
-            libwebkit2gtk-4.1-dev glib-networking ca-certificates imagemagick xvfb xauth
+            libwebkit2gtk-4.1-dev glib-networking ca-certificates imagemagick xvfb xauth xdotool
           rustup target add ${{ matrix.arch }}-unknown-linux-musl
       - name: Build Daemon
         run: cargo build --release --manifest-path emacs-os/Cargo.toml --bin emacs-os-daemon --target ${{ matrix.arch }}-unknown-linux-musl
