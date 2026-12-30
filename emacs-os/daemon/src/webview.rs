@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Default)]
@@ -87,7 +87,7 @@ impl WebViewManager {
             let mut rnd = [0u8; 8];
             rand::thread_rng().fill_bytes(&mut rnd);
             let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
-            let dir = std::env::temp_dir().join(format!("emacs-os-enclave-web-{}-{}", std::process::id(), hex));
+            let dir = std::env::temp_dir().join(format!("{}{}-{}", PROFILE_PREFIX, std::process::id(), hex));
             fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             self.ephemeral_profile_dir = Some(dir.clone());
             Ok((dir, true))
@@ -121,6 +121,9 @@ impl WebViewManager {
         let (profile_dir, is_ephemeral) = self.resolve_profile_dir(profile_root, opts.remember)?;
         let (backend, mut cmd) = detect_webview_command(url, title, &profile_dir, &opts)?;
         let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to launch embedded WebView ({}): {}", backend, e))?;
         let pid = child.id();
@@ -237,7 +240,7 @@ impl WebViewManager {
             end_server(&dir);
         }
         if let Some(dir) = self.ephemeral_profile_dir.take() {
-            for _ in 0..5 {
+            for _ in 0..25 {      // its last processes may still be closing files
                 if fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
                     return true;
                 }
@@ -246,6 +249,39 @@ impl WebViewManager {
             return !dir.exists();
         }
         false
+    }
+}
+
+const PROFILE_PREFIX: &str = "emacs-os-enclave-web-";
+
+/// Wipe the temporary profiles of services that could not do so, such as at a power cut.
+pub fn remove_abandoned_profiles() {
+    for entry in fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = name.to_str().and_then(|n| n.strip_prefix(PROFILE_PREFIX)?.split('-').next()?.parse().ok());
+        if owner.is_some_and(|pid| !process_exists(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    // Signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+}
+
+#[cfg(windows)]
+fn process_exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        CloseHandle(process);
+        true
     }
 }
 

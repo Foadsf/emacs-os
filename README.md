@@ -21,7 +21,7 @@ The macOS files need macOS 13 or later. They are put together on Linux CI runner
   - **Search** in the text of files, including Word, Excel and PowerPoint documents.
   - **Mail** (Microsoft, Google, or any IMAP/SMTP server), **Calendar** with week numbers and `.ics` import, **Tasks** on a board, and **Notes** that survive a crash.
   - **PDF:** pages are drawn by the built-in renderer; rotate, reorder, extract and merge them. **Pictures:** crop, rotate, resize and convert; in a terminal they are drawn with colored half blocks. **Music**, **Office** documents to read, and **archives**.
-  - **Web** pages in windows of Emacs OS, as text in a terminal. **Terminal**, **Calculator** with units, clipboard history, notifications, Task Manager, and a catalog of portable free programs that are checked against their SHA-256 sums.
+  - **Web** pages in windows of Emacs OS, as text in a terminal. **Terminal**, **Calculator** with units, clipboard history, notifications, Task Manager, and a catalog of free programs for the terminal that are checked against their SHA-256 sums.
   - An **assistant** that understands simple requests without any server, and asks before it changes anything.
 - **A service in Rust (`emacs-os/daemon/`)** does everything that takes time, so that the shell stays responsive. It listens on a loopback port with a new 256-bit token for every start, keeps a folder per account, and ends with Emacs. The weather comes from [Open-Meteo](https://open-meteo.com/) (CC BY 4.0), for a place that you choose, and only then.
 - **GNU Emacs 30 with few changes in C** (`src/emacs_os_core.c`, and 24-bit color in the Windows console), so that new versions of Emacs can be merged. `emacs -Q` and `--batch` work as usual.
