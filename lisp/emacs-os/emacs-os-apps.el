@@ -386,7 +386,10 @@
   "Return what shows web pages here: `xwidget', `window' or `text'."
   (cond ((not (display-graphic-p)) 'text)
         ((featurep 'xwidget-internal) 'xwidget)
-        ((memq system-type '(windows-nt darwin)) 'window)
+        ((or (memq system-type '(windows-nt darwin))
+             ;; The Linux files bring a web engine; other builds may not have one.
+             (file-executable-p (expand-file-name "bin/emacs-os-webview" (or (getenv "EMACS_OS_ROOT") "/nonexistent"))))
+         'window)
         (t 'text)))
 
 (defun emacs-os-open-url (url)

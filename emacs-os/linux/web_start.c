@@ -204,6 +204,7 @@ prepare (const char *profile)
   mkdir (profile, 0700);
   if (chdir (profile))
     fail (profile);
+  chmod (".", 0700);		/* It may be in /tmp.  */
   mkdir ("run", 0700);
   if (chdir ("run"))
     fail ("run");
@@ -255,8 +256,8 @@ start_server (void)
   int null = open ("/dev/null", O_RDWR);
   dup2 (null, 0);
   dup2 (null, 1);
-  if (!getenv ("EMACS_OS_WEB_DEBUG"))
-    dup2 (null, 2);
+  const char *log = getenv ("EMACS_OS_WEB_DEBUG");	/* the name of a file */
+  dup2 (log ? open (log, O_WRONLY | O_CREAT | O_APPEND, 0600) : null, 2);
 
   /* Plug-ins of the host are built for other libraries than the bundled ones.  */
   setenv ("GDK_PIXBUF_MODULE_FILE", "/dev/null", 1);

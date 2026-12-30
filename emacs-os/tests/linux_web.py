@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Open web pages with the bundled engine on systems that have none: linux_web.py EXE|RUNTIME OUT_DIR [IMAGE...]
 
-Needs docker, xwininfo, ImageMagick and an X server without access control (xvfb-run -s "-ac ...").
+Needs docker, sudo, openssl, ImageMagick and an X server without access control (xvfb-run -s "-ac ...").
 """
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ import os
 import pathlib
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 
 PAGE = b"""<!doctype html><meta charset=utf-8><title>loading</title>
 <body style="font:20px sans-serif;background:#fff"><h1>Web page</h1><p>Text, \xc3\xa4\xc3\xb6\xc3\xbc, \xe2\x82\xac</p>
@@ -67,45 +69,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def titles() -> list[str]:
-    out = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, errors="replace").stdout
-    return re.findall(r'0x\w+ "([^"]*)": \("emacs-os', out)
-
-
-def wait_title(pattern: str, seconds: float) -> str:
-    end, seen = time.time() + seconds, ""
-    while time.time() < end:
-        for seen in titles():
-            if re.search(pattern, seen):
-                return seen
-        time.sleep(0.3)
-    return ""
-
-
-def pages(run: list[str], url: str, shot: pathlib.Path) -> dict[str, bool]:
-    """Open windows with the command RUN and report what works."""
+def pages(run: list[str], url: str, bad_url: str, shot: pathlib.Path, stop: Callable[[str], None]) -> dict[str, bool]:
+    """Open windows with the command RUN and report what works.  STOP ends the programs with an argument."""
     ok: dict[str, bool] = {}
-    log = open(shot.with_suffix(".log"), "w")
+    log = shot.with_suffix(".log")
 
-    def window(address: str, pattern: str, seconds: float = 45) -> tuple[subprocess.Popen[bytes], str]:
-        start = time.time()
-        p = subprocess.Popen([*run, address, "/tmp/profile", "40,30,900,600", "Test"], stdout=log, stderr=log)
-        title = wait_title(pattern, seconds)
-        print(f"      {time.time() - start:4.1f} s  {title or f'NOT {pattern}: {titles()}'}", flush=True)
-        return p, title
+    def wait(pattern: str, start: int, seconds: float) -> str:
+        """The first line after START in the log of the window that has PATTERN."""
+        end = time.time() + seconds
+        while time.time() < end:
+            for line in (log.read_text(errors="replace")[start:] if log.exists() else "").splitlines():
+                if re.search(pattern, line):
+                    return line.removeprefix("title ")
+            time.sleep(0.2)
+        return ""
 
-    p, title = window(url, r"echo=|failed")
+    def window(address: str, pattern: str, seconds: float = 40) -> str:
+        start, seen = time.time(), len(log.read_text(errors="replace")) if log.exists() else 0
+        subprocess.Popen([*run, address, "/tmp/profile", "40,30,900,600", "Test"])
+        title = wait(pattern, seen, seconds)
+        print(f"      {time.time() - start:4.1f} s  {title or 'NOT ' + pattern}", flush=True)
+        return title
+
+    title = window(url, r"echo=|failed")
     ok["scripts, storage and requests"] = "drawn=238 visits=1 stored=kept hash=32 echo=sent" in title
+    time.sleep(1.5)
     subprocess.run(["import", "-window", "root", str(shot)])
-    q, title = window(url, r"visits=2")
-    ok["windows share a session"] = bool(title)
-    p.kill(), q.kill()
-    ok["a window ends with its program"] = any(not titles() or time.sleep(0.3) for _ in range(20))
-    p, title = window("https://example.com/", r"Example Domain")
-    ok["https"] = title.startswith("example.com ")
-    q, title = window("https://expired.badssl.com/", r"not valid")
-    ok["bad certificates are refused"] = bool(title)
-    p.kill(), q.kill()
+    # The word and the orange box of the page: pixels, not only a title.
+    colours = subprocess.run(["convert", str(shot), "-unique-colors", "txt:-"], capture_output=True, text=True).stdout
+    ok["the page is drawn"] = "#EE8800" in colours.upper() and colours.count("\n") > 10
+    ok["windows share a session"] = bool(window(url + "?second", r"visits=2"))
+    seen = len(log.read_text(errors="replace"))
+    stop("?second")
+    ok["a window ends with its program"] = wait(r"^windows 1$", seen, 10) != ""
+    ok["https"] = any(window(f"https://{host}/", rf"{host} . .*{word}") for host, word in (("example.com", "Example Domain"), ("www.debian.org", "Debian")))
+    ok["bad certificates are refused"] = bool(window(bad_url, r"certificate of this site is not valid"))
     return ok
 
 
@@ -142,6 +140,13 @@ def main() -> int:
     port = server.server_address[1]
     bad = 0
     with tempfile.TemporaryDirectory(prefix="emacs-os-web-") as d:
+        subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "2",
+                               "-addext", "subjectAltName=DNS:localhost", "-keyout", f"{d}/key", "-out", f"{d}/cert"], stderr=subprocess.DEVNULL)
+        unknown = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(f"{d}/cert", f"{d}/key")
+        unknown.socket = tls.wrap_socket(unknown.socket, server_side=True)
+        threading.Thread(target=unknown.serve_forever, daemon=True).start()
         if given.is_file():
             subprocess.check_call(["cp", str(given), f"{d}/emacs-os"])
             subprocess.check_call([f"{d}/emacs-os", "--selftest"], env={**os.environ, "EMACS_OS_DATA": f"{d}/data"})
@@ -154,14 +159,29 @@ def main() -> int:
                 print("SKIP ", image)
                 continue
             name = re.sub(r"\W", "-", image)
-            box = subprocess.check_output(["docker", "run", "-d", "--rm", "--init", "--network", "host", "-e", "DISPLAY", "-e", "EMACS_OS_WEB_DEBUG=1",
-                                           "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{given}:/runtime:ro", image, "sleep", "600"], text=True).strip()
+            # Every desktop has fonts.  The X server needs the shared memory of its programs.
+            box = subprocess.check_output(["docker", "run", "-d", "--rm", "--init", "--network", "host", "--ipc", "host", "-e", "DISPLAY",
+                                           "-e", f"EMACS_OS_WEB_DEBUG=/out/web-{name}.log", "-v", f"{out}:/out",
+                                           "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{given}:/runtime:ro",
+                                           "-v", "/usr/share/fonts:/usr/share/fonts:ro", "-v", "/etc/fonts:/etc/fonts:ro",
+                                           image, "sleep", "600"], text=True).strip()
             print(f"      {image}", flush=True)
+            log = out / f"web-{name}.log"
+            log.touch()
+            log.chmod(0o666)  # The container writes it as root.
             try:
                 run = ["docker", "exec", "-i", box, "/runtime/bin/emacs-os-webview"]
-                result = pages(run, f"http://127.0.0.1:{port}/", out / f"web-{name}.png")
+                def programs() -> str:
+                    return subprocess.run(["docker", "top", box, "-o", "pid,args"], capture_output=True, text=True).stdout
+
+                def stop(word: str) -> None:
+                    for line in programs().splitlines():
+                        if word in line:
+                            subprocess.run(["sudo", "kill", "-9", line.split()[0]])
+
+                result = pages(run, f"http://127.0.0.1:{port}/", f"https://localhost:{unknown.server_address[1]}/", out / f"web-{name}.png", stop)
                 subprocess.run([*run, "--quit", "/tmp/profile"], timeout=20)
-                left = subprocess.run(["docker", "top", box, "-o", "pid,args"], capture_output=True, text=True).stdout
+                left = programs()
                 result["it ends when told to"] = "WebKit" not in left and "real/emacs-os-webview" not in left
             finally:
                 subprocess.run(["docker", "kill", box], capture_output=True)
@@ -169,7 +189,7 @@ def main() -> int:
             bad += bool(failed)
             print("FAIL " if failed else "OK   ", image, "; ".join(failed), flush=True)
             if failed:
-                print((out / f"web-{name}.log").read_text(errors="replace")[-2500:], flush=True)
+                subprocess.run(["sudo", "tail", "-c", "2500", str(out / f"web-{name}.log")])
     return 1 if bad else 0
 
 

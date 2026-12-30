@@ -13,6 +13,7 @@
 static WebKitWebContext *context;
 static GHashTable *windows;	/* GtkWindow -> its connection, or NULL for a popup */
 static guint ending;
+static gboolean debug;
 
 static gboolean
 end (gpointer data)
@@ -26,6 +27,8 @@ on_destroy (GtkWidget *window, gpointer data)
 {
   GSocketConnection *connection = g_hash_table_lookup (windows, window);
   g_hash_table_remove (windows, window);
+  if (debug)
+    g_printerr ("windows %u\n", g_hash_table_size (windows));
   if (connection)
     {
       /* `on_read' sees this too and frees its part.  */
@@ -49,6 +52,8 @@ show_title (WebKitWebView *view, GParamSpec *spec, GtkWindow *window)
 		? g_strdup_printf ("%s \u2014 %s", host, title && *title ? title : fallback ? fallback : "")
 		: g_strdup (fallback ? fallback : "Emacs OS"));
   gtk_window_set_title (window, text);
+  if (debug)
+    g_printerr ("title %s\n", text);
   g_free (text);
   if (u)
     g_uri_unref (u);
@@ -70,6 +75,7 @@ static gboolean
 on_failed (WebKitWebView *view, WebKitLoadEvent event, const char *uri, GError *error, gpointer data)
 {
   if (g_error_matches (error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)
+      || g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)
       || error->domain == WEBKIT_POLICY_ERROR)
     return FALSE;
   show_message (view, uri, error->message);
@@ -275,6 +281,7 @@ main (int argc, char **argv)
   GError *error = NULL;
   gtk_init (&argc, &argv);
   g_set_prgname ("emacs-os");
+  debug = g_getenv ("EMACS_OS_WEB_DEBUG") != NULL;
   windows = g_hash_table_new_full (NULL, NULL, NULL, NULL);
 
   char *run = g_get_current_dir (), *profile = g_path_get_dirname (run);
