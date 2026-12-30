@@ -81,9 +81,14 @@
           (emacs-os-daemon-ready-p)))))
 
 (defun emacs-os-daemon-stop ()
-  "Stop the service."
+  "Stop the service.
+At the end of its input it closes the web windows and wipes what they stored."
   (interactive)
   (when (process-live-p emacs-os-daemon-process)
+    (let ((deadline (+ (float-time) 3.0)))
+      (ignore-errors (process-send-eof emacs-os-daemon-process))
+      (while (and (process-live-p emacs-os-daemon-process) (< (float-time) deadline))
+        (accept-process-output emacs-os-daemon-process 0.05)))
     (delete-process emacs-os-daemon-process))
   (setq emacs-os-daemon-process nil
         emacs-os-daemon-port nil

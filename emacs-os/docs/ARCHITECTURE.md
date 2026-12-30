@@ -73,7 +73,7 @@ Transport: HTTP/1.1 `POST /rpc` on `127.0.0.1:<ephemeral_port>` (strict `Host` h
 {"port": 54321, "token": "<64-hex>", "version": "0.6.4", "pid": 12345}
 ```
 
-Watchdog: Daemon monitors parent PID (`--parent-pid <pid>`) and exits cleanly within 2 seconds if the parent Emacs process terminates.
+End: with `--parent-pid <pid>` the daemon ends when its standard input or the parent Emacs ends. It then closes the web windows and wipes their temporary profile.
 
 Core RPC Methods:
 
@@ -96,7 +96,7 @@ Core RPC Methods:
 | `webview.*` | `webview.open`, `webview.list`, `webview.close`, `webview.clear_session` | A window with a profile of its own |
 | `calc.*` | `calc.eval` | Safe math expression + engineering unit converter (length, area, volume, pressure, temperature, current density, roughness) |
 | `clipboard.*` | `clipboard.list`, `clipboard.push`, `clipboard.pin`, `clipboard.delete`, `clipboard.clear` | Bounded to 25 entries, in-memory only, wiped on sign-out |
-| `apps.*` | `apps.catalog`, `apps.install`, `apps.launch`, `apps.stop`, `apps.running`, `apps.webapps.*` | HTTPS + SHA-256 mandatory; child process bound to Job Object / process group |
+| `apps.*` | `apps.catalog`, `apps.install`, `apps.webapps.*` | Programs for the terminal only: Emacs OS does not host the windows of other programs. HTTPS + SHA-256 mandatory |
 | `assistant.*` | `assistant.query`, `assistant.confirm` | Deterministic offline intent parser; write intents require explicit `confirm_id` |
 
 Tests: `emacs-os/tests/test_ui_contract.py` compares every call in the shell with the service, and `emacs-os/tests/emacs-os-tests.el` opens every view at 80 columns, presses buttons and compares the shortcuts with the list of `F1`.

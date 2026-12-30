@@ -586,7 +586,6 @@
 (defun emacs-os-taskman--render ()
   "Fill the Task Manager."
   (let* ((metrics (emacs-os-rpc "system.metrics"))
-         (running (seq-filter (lambda (p) (alist-get 'alive p)) (emacs-os-rpc "apps.running")))
          (webs (seq-filter (lambda (w) (alist-get 'alive w)) (emacs-os-rpc-safe "webview.list")))
          (memory (alist-get 'rss (process-attributes (emacs-pid))))
          (uptime (or (alist-get 'uptime_seconds metrics) 0)))
@@ -596,14 +595,8 @@
        ,@(and memory `(("Memory of Emacs OS" . ,(emacs-os-files--human-size (* 1024 memory)))))
        ("Size of the workspace" . ,(emacs-os-files--human-size (alist-get 'workspace_bytes metrics)))
        ("Processes" . ,(format "%d (Emacs), %s (service)" (emacs-pid) (alist-get 'daemon_pid metrics)))))
-    (emacs-os-ui-insert-heading "Programs and web windows")
-    (unless (or running webs) (emacs-os-ui-insert-note "None."))
-    (dolist (p running)
-      (let ((id (alist-get 'app_id p)))
-        (emacs-os-ui-insert-row `((,id :flex 1 :icon (apps accent "·")) (,(format "process %s" (alist-get 'pid p)) :width 18 :from 50 :face emacs-os-muted-face))
-                                :id id :data p
-                                :controls (list (emacs-os-ui-link "End" (lambda () (emacs-os-rpc "apps.stop" `((app_id . ,id))) (emacs-os-ui-refresh))
-                                                                  :danger t)))))
+    (emacs-os-ui-insert-heading "Web windows")
+    (unless webs (emacs-os-ui-insert-note "None."))
     (dolist (w webs)
       (let ((id (alist-get 'id w)))
         (emacs-os-ui-insert-row `((,(or (alist-get 'title w) (alist-get 'url w)) :flex 1 :icon (web accent "·")))
@@ -625,14 +618,14 @@
 ;; ---------------------------------------------------------------------------
 
 (defun emacs-os-store-open ()
-  "Show the free programs that can be added."
+  "Show the free terminal programs that can be added."
   (interactive)
   (emacs-os-ui-show "*Emacs OS App Catalog*" #'emacs-os-store--render :max-width 130))
 
 (defun emacs-os-store--render ()
   "Fill the App Catalog."
   (let ((catalog (emacs-os-rpc "apps.catalog")) (category nil))
-    (emacs-os-ui-insert-header 'apps "App Catalog" "Free programs that need no installation, from the releases of their makers")
+    (emacs-os-ui-insert-header 'apps "App Catalog" "Free programs for the terminal, from the releases of their makers")
     (dolist (app (sort (copy-sequence catalog)
                        (lambda (a b) (string-lessp (alist-get 'category a) (alist-get 'category b)))))
       (unless (equal category (alist-get 'category app))
@@ -649,12 +642,8 @@
          :controls
          (list (cond (busy (propertize "Installing..." 'face 'emacs-os-muted-face))
                      ((alist-get 'path app)
-                      (if (alist-get 'gui app)
-                          (emacs-os-ui-link "Start" (lambda ()
-                                                      (emacs-os-rpc "apps.launch" `((app_id . ,id)))
-                                                      (message "Started %s." name)))
-                        (propertize "In Terminal" 'face 'emacs-os-muted-face)))
-                     ((alist-get 'repo app)
+                      (propertize "In Terminal" 'face 'emacs-os-muted-face))
+                     (t
                       (emacs-os-ui-link "Install" (lambda () (emacs-os-store--install id name home view)))))
                (emacs-os-ui-link "Website" (lambda () (emacs-os-open-url home)))))))
     (insert "\n")

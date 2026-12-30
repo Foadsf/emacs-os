@@ -1,13 +1,13 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 
-/// A program the Apps page offers.
+/// A program the App Catalog offers.  Only programs for the terminal belong here: Emacs OS
+/// does not host the windows of other programs.
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogApp {
     pub id: &'static str,
@@ -16,31 +16,26 @@ pub struct CatalogApp {
     pub description: &'static str,
     pub license: &'static str,
     pub homepage: &'static str,
-    /// Runs in a window of its own rather than in the terminal.
-    pub gui: bool,
     /// GitHub repository whose releases can be installed from here.
-    pub repo: Option<&'static str>,
+    pub repo: &'static str,
     pub path: Option<String>,
 }
 
 fn catalog_entries() -> Vec<CatalogApp> {
-    let app = |id, name, category, description, license, homepage, gui, repo| CatalogApp {
+    let app = |id, name, category, description, license, homepage, repo| CatalogApp {
         id,
         name,
         category,
         description,
         license,
         homepage,
-        gui,
         repo,
         path: None,
     };
     vec![
-        app("rg", "ripgrep", "Developer", "Search text in files, fast", "MIT / Unlicense", "https://github.com/BurntSushi/ripgrep", false, Some("BurntSushi/ripgrep")),
-        app("fd", "fd", "Developer", "Find files by name", "MIT / Apache-2.0", "https://github.com/sharkdp/fd", false, Some("sharkdp/fd")),
-        app("rclone", "rclone", "Cloud storage", "Copy and sync files with OneDrive, Google Drive, S3, WebDAV and SFTP", "MIT", "https://rclone.org", false, Some("rclone/rclone")),
-        app("openscad", "OpenSCAD", "CAD", "Solid models from scripts", "GPL-2.0", "https://openscad.org/downloads.html", true, None),
-        app("solvespace", "SolveSpace", "CAD", "Parametric 2D and 3D drawing", "GPL-3.0", "https://solvespace.com/download.pl", true, None),
+        app("rg", "ripgrep", "Developer", "Search text in files, fast", "MIT / Unlicense", "https://github.com/BurntSushi/ripgrep", "BurntSushi/ripgrep"),
+        app("fd", "fd", "Developer", "Find files by name", "MIT / Apache-2.0", "https://github.com/sharkdp/fd", "sharkdp/fd"),
+        app("rclone", "rclone", "Cloud storage", "Copy and sync files with OneDrive, Google Drive, S3, WebDAV and SFTP", "MIT", "https://rclone.org", "rclone/rclone"),
     ]
 }
 
@@ -94,9 +89,8 @@ pub fn install(apps_root: &Path, app_id: &str, api: &str) -> Result<serde_json::
         .into_iter()
         .find(|a| a.id == app_id)
         .ok_or_else(|| format!("Unknown program '{}'", app_id))?;
-    let repo = app.repo.ok_or_else(|| format!("{} is not available here; see {}", app.name, app.homepage))?;
     let release: serde_json::Value = crate::net::agent()
-        .get(&format!("{}/repos/{}/releases/latest", api, repo))
+        .get(&format!("{}/repos/{}/releases/latest", api, app.repo))
         .call()
         .map_err(|e| format!("Cannot look up {}: {}", app.name, e))?
         .into_json()
@@ -180,18 +174,9 @@ pub struct AddedWebApp {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct RunningAppInfo {
-    pub app_id: String,
-    pub pid: u32,
-    pub started_at: String,
-    pub alive: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceMetrics {
     pub daemon_pid: u32,
     pub uptime_seconds: u64,
-    pub managed_processes: usize,
     pub workspace_bytes: u64,
     pub platform: String,
     pub arch: String,
@@ -199,17 +184,13 @@ pub struct WorkspaceMetrics {
 
 pub struct AppSupervisor {
     pub apps_root: PathBuf,
-    children: HashMap<String, (Child, String)>,
 }
 
 impl AppSupervisor {
     pub fn new(data_root: &Path) -> Result<Self, String> {
         let apps_root = data_root.join("apps");
         fs::create_dir_all(&apps_root).map_err(|e| e.to_string())?;
-        Ok(Self {
-            apps_root,
-            children: HashMap::new(),
-        })
+        Ok(Self { apps_root })
     }
 
     /// The catalog, with what is on this computer already.
@@ -219,18 +200,6 @@ impl AppSupervisor {
             app.path = locate(&self.apps_root, app).map(|p| p.to_string_lossy().to_string());
         }
         apps
-    }
-
-    pub fn launch(&mut self, app_id: &str) -> Result<u32, String> {
-        let app = catalog_entries()
-            .into_iter()
-            .find(|a| a.id == app_id)
-            .ok_or_else(|| format!("Unknown program '{}'", app_id))?;
-        let exe = locate(&self.apps_root, &app).ok_or_else(|| format!("{} is not installed", app.name))?;
-        let child = Command::new(&exe).spawn().map_err(|e| format!("Cannot start {}: {}", app.name, e))?;
-        let pid = child.id();
-        self.children.insert(app_id.to_string(), (child, Utc::now().to_rfc3339()));
-        Ok(pid)
     }
 
     pub fn load_added_webapps(meta_dir: &Path) -> Vec<AddedWebApp> {
@@ -275,42 +244,6 @@ impl AppSupervisor {
         let raw = serde_json::to_string_pretty(&apps).map_err(|e| e.to_string())?;
         crate::enclave::atomic_write(&p, raw.as_bytes())?;
         Ok(app)
-    }
-
-    pub fn list_running(&mut self) -> Vec<RunningAppInfo> {
-        let mut out = Vec::new();
-        for (id, (child, started)) in self.children.iter_mut() {
-            let alive = matches!(child.try_wait(), Ok(None));
-            out.push(RunningAppInfo {
-                app_id: id.clone(),
-                pid: child.id(),
-                started_at: started.clone(),
-                alive,
-            });
-        }
-        out
-    }
-
-    pub fn stop_app(&mut self, app_id: &str) -> Result<bool, String> {
-        if let Some((mut child, _)) = self.children.remove(app_id) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub fn stop_all(&mut self) {
-        for (_, (mut child, _)) in self.children.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for AppSupervisor {
-    fn drop(&mut self) {
-        self.stop_all();
     }
 }
 
@@ -499,6 +432,6 @@ mod tests {
         let err = install(dir.path(), "fd", &release_server(|_| String::new())).unwrap_err();
         assert!(err.contains("no checksum"), "{}", err);
         assert!(!dir.path().join("fd").exists());
-        assert!(install(dir.path(), "openscad", "http://127.0.0.1:1").is_err());
+        assert!(install(dir.path(), "no-such-program", "http://127.0.0.1:1").is_err());
     }
 }

@@ -101,6 +101,8 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn main() {
+    #[cfg(windows)]
+    keep_pipes_private();
     let args: Vec<String> = std::env::args().collect();
     let mut data_dir: Option<PathBuf> = None;
     let mut parent_pid: Option<u32> = None;
@@ -168,7 +170,16 @@ fn main() {
     let _ = std::io::stdout().flush();
 
     if let Some(ppid) = parent_pid {
-        std::thread::spawn(move || watchdog_loop(ppid));
+        webview::remove_abandoned_profiles();
+        let (st1, st2) = (Arc::clone(&state), Arc::clone(&state));
+        std::thread::spawn(move || {
+            wait_for_end_of_input();
+            end_service(&st1);
+        });
+        std::thread::spawn(move || {
+            wait_for_end_of_parent(ppid);
+            end_service(&st2);
+        });
     }
 
     for stream in listener.incoming().flatten() {
@@ -221,22 +232,52 @@ fn run_selftest(root: &PathBuf) -> Result<String, String> {
     .to_string())
 }
 
-/// Exit together with Emacs, however it ends.
+/// Every program started from here gets a copy of each handle that can be inherited.  Emacs waits
+/// for the last copy of its pipes to close, so one in a program that stays open would freeze it.
+#[cfg(windows)]
+fn keep_pipes_private() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
+/// Close the web windows, wipe what they stored for this session and exit.
+fn end_service(state: &Mutex<DaemonState>) -> ! {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.webview.clear_session();
+    std::process::exit(0)
+}
+
+/// Emacs closes the input of the service when it quits.
+fn wait_for_end_of_input() {
+    let mut buf = [0u8; 64];
+    loop {
+        match std::io::stdin().read(&mut buf) {
+            Ok(0) => return,
+            Err(e) if e.kind() != std::io::ErrorKind::Interrupted => return,
+            _ => {}
+        }
+    }
+}
+
+/// However Emacs ends.
 #[cfg(unix)]
-fn watchdog_loop(ppid: u32) {
+fn wait_for_end_of_parent(ppid: u32) {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         // Signal 0 only checks that the process exists.
         let gone = unsafe { libc::kill(ppid as i32, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
-            std::process::exit(0);
+            return;
         }
     }
 }
 
 #[cfg(windows)]
-fn watchdog_loop(ppid: u32) {
+fn wait_for_end_of_parent(ppid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
     unsafe {
@@ -246,7 +287,6 @@ fn watchdog_loop(ppid: u32) {
             CloseHandle(parent);
         }
     }
-    std::process::exit(0);
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
@@ -555,7 +595,6 @@ fn dispatch_state(st: &mut DaemonState, method: &str, params: &Value) -> RpcResu
             "uptime_seconds": st.started_at.elapsed().as_secs()
         })),
         "system.metrics" => {
-            let running = st.apps.list_running().iter().filter(|a| a.alive).count();
             let ws_bytes = st
                 .enclave
                 .active_files_dir()
@@ -564,7 +603,6 @@ fn dispatch_state(st: &mut DaemonState, method: &str, params: &Value) -> RpcResu
             Ok(json!(apps::WorkspaceMetrics {
                 daemon_pid: std::process::id(),
                 uptime_seconds: st.started_at.elapsed().as_secs(),
-                managed_processes: running,
                 workspace_bytes: ws_bytes,
                 platform: std::env::consts::OS.to_string(),
                 arch: std::env::consts::ARCH.to_string(),
@@ -1613,10 +1651,6 @@ fn dispatch_state(st: &mut DaemonState, method: &str, params: &Value) -> RpcResu
 
         // Portable App Store & Added Web Apps
         "apps.catalog" => Ok(json!(st.apps.catalog())),
-        "apps.launch" => {
-            let app_id = params["app_id"].as_str().unwrap_or("");
-            st.apps.launch(app_id).map(|pid| json!({"pid": pid})).map_err(|e| (-32032, e))
-        }
         "apps.webapps.remove" => {
             let wid = params["id"].as_str().unwrap_or("");
             st.enclave
@@ -1644,12 +1678,6 @@ fn dispatch_state(st: &mut DaemonState, method: &str, params: &Value) -> RpcResu
                     .map_err(map_lock_err)
             }
         }
-        "apps.running" => Ok(json!(st.apps.list_running())),
-        "apps.stop" => {
-            let app_id = params["app_id"].as_str().unwrap_or("");
-            st.apps.stop_app(app_id).map(|b| json!({"stopped": b})).map_err(|e| (-32000, e))
-        }
-
         // Natural-Language Assistant (Preview-before-Write)
         "assistant.confirm" => {
             let cid = params["confirm_id"].as_str().unwrap_or("");
